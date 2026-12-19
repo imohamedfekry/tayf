@@ -1,0 +1,21 @@
+{
+  "name": "tayf",
+  "private": true,
+  "engines": {
+    "node": ">=22.12",
+    "pnpm": ">=10"
+  },
+  "packageManager": "pnpm@10.20.0",
+  "scripts": {
+    "dev:server": "pnpm --filter server start:dev",
+    "dev:web": "pnpm --filter web dev",
+    "dev:shared": "pnpm --filter @tayf/shared dev",
+    "build": "pnpm --filter @tayf/shared build && pnpm --filter server build && pnpm --filter web build"
+  },
+  "devDependencies": {
+    "oxlint": "^1.98.0",
+    "oxlint-tsgolint": "^7.1.2000",
+    "prettier": "^3.10.3",
+    "typescript": "^6.0.3"
+  }
+}
