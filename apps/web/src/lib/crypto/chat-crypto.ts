@@ -1,10 +1,11 @@
-import { IV_BYTES, PUB_KEY_BYTES } from '@tayf/shared';
+import { IV_BYTES, MAX_VOICE_BYTES, PUB_KEY_BYTES } from '@tayf/shared';
 
 type U8 = Uint8Array<ArrayBuffer>; // محتاج TypeScript 5.7 أو أحدث
 
 const VERSION = 1;
 const BLOCK = 64;
 const MAX_TEXT_BYTES = 4000;
+const VOICE_MIME = /^audio\/(?:webm|mp4|ogg)(?:\s*;\s*codecs=[a-z0-9._-]+(?:\s*,\s*[a-z0-9._-]+)*)?$/i;
 const ECDH = { name: 'ECDH', namedCurve: 'P-256' } as const;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -169,6 +170,42 @@ export class ChatCrypto {
 
   async decryptText(m: SealedInput): Promise<string> {
     return dec.decode(await this.open(MsgType.Text, m));
+  }
+
+  encryptVoice(audio: Uint8Array, mime: string): Promise<Sealed> {
+    const mimeBytes = enc.encode(mime);
+    if (!audio.length || !mimeBytes.length || mimeBytes.length > 255 || !VOICE_MIME.test(mime)) {
+      return Promise.reject(new ChatCryptoError('invalid voice data'));
+    }
+
+    const plainLength = 1 + mimeBytes.length + audio.length;
+    const ciphertextLength = Math.ceil((plainLength + 4) / BLOCK) * BLOCK + 16;
+    if (ciphertextLength > MAX_VOICE_BYTES) {
+      return Promise.reject(new ChatCryptoError('voice message too large'));
+    }
+
+    const plain = new Uint8Array(plainLength);
+    plain[0] = mimeBytes.length;
+    plain.set(mimeBytes, 1);
+    plain.set(audio, 1 + mimeBytes.length);
+    return this.seal(MsgType.Voice, plain);
+  }
+
+  async decryptVoice(m: SealedInput): Promise<{ audio: U8; mime: string }> {
+    const plain = await this.open(MsgType.Voice, m);
+    if (plain.length < 2) throw new ChatCryptoError('bad voice layout');
+    const mimeLength = plain[0]!;
+    if (!mimeLength || mimeLength >= plain.length) throw new ChatCryptoError('bad voice layout');
+
+    let mime: string;
+    try {
+      mime = dec.decode(plain.subarray(1, 1 + mimeLength));
+    } catch {
+      throw new ChatCryptoError('bad voice mime');
+    }
+    if (!VOICE_MIME.test(mime)) throw new ChatCryptoError('unsupported voice mime');
+
+    return { audio: plain.slice(1 + mimeLength), mime };
   }
 
   /** بيمسح المراجع. (CryptoKey مش ممكن يتصفّر يدوياً، فبنسيبه للـ GC) */

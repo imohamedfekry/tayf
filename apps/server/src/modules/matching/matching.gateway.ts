@@ -6,6 +6,7 @@ import {
 import type { Server, Socket } from 'socket.io';
 import { MatchingService } from './matching.service.js';
 import { Logger } from '@nestjs/common/services/index.js';
+import { VoiceConsentService } from '../../voice/voice-consent.service.js';
 
 const ROOM = 'r:';
 
@@ -15,7 +16,10 @@ export class MatchingGateway implements OnGatewayConnection, OnGatewayDisconnect
     private lastFind = new Map<string, number>();
     private readonly logger = new Logger(MatchingGateway.name);
 
-    constructor(private readonly matching: MatchingService) { }
+    constructor(
+        private readonly matching: MatchingService,
+        private readonly voiceConsent: VoiceConsentService,
+    ) { }
 
     handleConnection(client: Socket) {
         // 'disconnecting' event is emitted before the socket is actually disconnected, allowing you to perform cleanup tasks or notify other clients before the disconnection occurs.
@@ -53,11 +57,11 @@ export class MatchingGateway implements OnGatewayConnection, OnGatewayDisconnect
         }
 
         const roomId = ROOM + randomUUID();
-        await this.server.in([client.id, partnerId]).socketsJoin(roomId);
+        this.server.in([client.id, partnerId]).socketsJoin(roomId);
         // if the partner leaves at this moment, the room will have only one person left
         const members = await this.server.in(roomId).fetchSockets();
         if (members.length < 2) {
-            client.leave(roomId);
+            await client.leave(roomId);
             return this.tryMatch(client, attempt + 1);
         }
         this.server.to(roomId).emit('partner_found', { roomId });
@@ -70,8 +74,9 @@ export class MatchingGateway implements OnGatewayConnection, OnGatewayDisconnect
     private async endChat(client: Socket) {
         const room = this.roomOf(client);          // before any await, otherwise rooms get cleared
         if (room) {
+            this.voiceConsent.clear(room);
             client.to(room).emit('partner_left');
-            await this.server.in(room).socketsLeave(room);
+            this.server.in(room).socketsLeave(room);
         }
         await this.matching.cancel(client.id);
     }

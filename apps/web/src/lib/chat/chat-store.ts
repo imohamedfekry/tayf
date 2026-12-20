@@ -1,16 +1,26 @@
 import { create } from 'zustand';
 import { io, type Socket } from 'socket.io-client';
-import type { ClientToServerEvents, ServerToClientEvents } from '@tayf/shared';
+import { VOICE_COOLDOWN_MS, type ClientToServerEvents, type ServerToClientEvents } from '@tayf/shared';
 import { ChatCrypto } from '../crypto/chat-crypto';
+import { reduceVoiceState, type VoiceEvent, type VoiceState } from './voice-state';
+import { VoiceRecorder, VoiceRecorderError, type VoiceRecording } from './voice-recorder';
+import {
+  playIncomingMessageSound,
+  playMatchSound,
+  unlockMatchSound,
+} from './match-sound';
 
 type AppSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
 
 export type Status = 'idle' | 'searching' | 'handshaking' | 'chatting' | 'ended';
-export type ChatMessage = { id: string; from: 'me' | 'peer' | 'system'; text: string };
+export type ChatMessage =
+  | { id: string; kind: 'text'; from: 'me' | 'peer'; text: string }
+  | { id: string; kind: 'voice'; from: 'me' | 'peer'; url: string; durationMs: number }
+  | { id: string; kind: 'system'; from: 'system'; text: string };
 
 type Session = {
   cryptoP: Promise<ChatCrypto>;
-  ready: Promise<void>;            // بيتحقق لما التشفير يتأسس
+  ready: Promise<void>;
   resolve: () => void;
   reject: () => void;
   closed: boolean;
@@ -27,143 +37,308 @@ function startSession(): Session {
   return { cryptoP: ChatCrypto.create(), ready, resolve, reject, closed: false };
 }
 
+function blobFromAudio(audio: Uint8Array, mime: string): Blob {
+  const copy = new ArrayBuffer(audio.byteLength);
+  new Uint8Array(copy).set(audio);
+  return new Blob([copy], { type: mime });
+}
+
+function shouldPlayIncomingSound(): boolean {
+  return (
+    typeof document !== 'undefined' &&
+    (document.visibilityState !== 'visible' || !document.hasFocus())
+  );
+}
+
+function recorderErrorText(error: unknown): string {
+  if (!(error instanceof VoiceRecorderError)) return 'تعذر تسجيل الرسالة الصوتية';
+  if (error.code === 'permission-denied') return 'لم يتم السماح باستخدام الميكروفون';
+  if (error.code === 'no-device') return 'لم يتم العثور على ميكروفون';
+  if (error.code === 'empty-recording') return 'لم يلتقط التسجيل صوتًا؛ حاول مرة أخرى';
+  return 'تسجيل الرسائل الصوتية غير مدعوم في هذا المتصفح';
+}
+
 type ChatState = {
   status: Status;
   fingerprint: string | null;
   messages: ChatMessage[];
+  voiceState: VoiceState;
+  recording: boolean;
+  recordingStartedAt: number | null;
+  voiceCooldownUntil: number;
   findPartner: () => void;
   send: (text: string) => Promise<boolean>;
   leave: () => void;
   skip: () => void;
+  requestVoice: () => void;
+  respondVoice: (accept: boolean) => void;
+  startRecording: () => Promise<void>;
+  stopAndSendVoice: () => Promise<void>;
+  cancelRecording: () => Promise<void>;
 };
 
 export const useChat = create<ChatState>()((set, get) => {
   let socket: AppSocket | null = null;
   let session: Session | null = null;
+  let recorder: VoiceRecorder | null = null;
+  let lastVoiceSent = 0;
+  const voiceUrls = new Set<string>();
 
-  const addMsg = (from: ChatMessage['from'], text: string) =>
-    set((s) => ({ messages: [...s.messages, { id: crypto.randomUUID(), from, text }] }));
+  const addSystem = (text: string) =>
+    set((state) => ({
+      messages: [...state.messages, { id: crypto.randomUUID(), kind: 'system', from: 'system', text }],
+    }));
 
-  const closeSession = () => {
-    const s = session;
-    session = null;
-    if (!s) return;
-    s.closed = true;
-    s.reject();
-    s.cryptoP.then((c) => c.destroy()).catch(() => {});
+  const addText = (from: 'me' | 'peer', text: string) =>
+    set((state) => ({
+      messages: [...state.messages, { id: crypto.randomUUID(), kind: 'text', from, text }],
+    }));
+
+  const addVoice = (from: 'me' | 'peer', audio: Uint8Array, mime: string, durationMs: number) => {
+    const url = URL.createObjectURL(blobFromAudio(audio, mime));
+    voiceUrls.add(url);
+    set((state) => ({
+      messages: [...state.messages, { id: crypto.randomUUID(), kind: 'voice', from, url, durationMs }],
+    }));
   };
 
-  const fail = (sess: Session, text: string) => {
-    if (sess.closed) return;
+  const revokeVoiceUrls = () => {
+    voiceUrls.forEach((url) => URL.revokeObjectURL(url));
+    voiceUrls.clear();
+  };
+
+  const cancelActiveRecorder = () => {
+    const active = recorder;
+    recorder = null;
+    if (!active) return;
+    void active.cancel().catch(() => addSystem('تعذر إيقاف الميكروفون'));
+  };
+
+  const resetVoice = () => {
+    cancelActiveRecorder();
+    revokeVoiceUrls();
+    lastVoiceSent = 0;
+    set({
+      voiceState: reduceVoiceState(get().voiceState, { type: 'chat_reset' }),
+      recording: false,
+      recordingStartedAt: null,
+      voiceCooldownUntil: 0,
+    });
+  };
+
+  const closeSession = () => {
+    const current = session;
+    session = null;
+    if (!current) return;
+    current.closed = true;
+    current.reject();
+    current.cryptoP.then((crypto) => crypto.destroy()).catch(() => {});
+  };
+
+  const failSession = (current: Session, text: string) => {
+    if (current.closed) return;
     closeSession();
+    resetVoice();
     socket?.emit('leave');
-    addMsg('system', text);
-    set({ status: 'ended' });
+    addSystem(text);
+    set({ status: 'ended', fingerprint: null });
+  };
+
+  const transmitVoice = async (current: Session, recording: VoiceRecording) => {
+    if (
+      current.closed ||
+      session !== current ||
+      !socket ||
+      get().status !== 'chatting' ||
+      get().voiceState !== 'open'
+    ) {
+      return;
+    }
+    if (!recording.audio.length) return;
+    if (Date.now() - lastVoiceSent < VOICE_COOLDOWN_MS) {
+      addSystem('انتظر قليلًا قبل إرسال رسالة صوتية أخرى');
+      return;
+    }
+
+    const crypto = await current.cryptoP;
+    const message = await crypto.encryptVoice(recording.audio, recording.mime);
+    if (current.closed || session !== current) return;
+    socket.emit('voice', message);
+    lastVoiceSent = Date.now();
+    set({ voiceCooldownUntil: lastVoiceSent + VOICE_COOLDOWN_MS });
+    addVoice('me', recording.audio, recording.mime, recording.durationMs);
+  };
+
+  const finishRecording = async (
+    active: VoiceRecorder,
+    current: Session,
+    recording: VoiceRecording,
+  ) => {
+    if (recorder === active) recorder = null;
+    set({ recording: false, recordingStartedAt: null });
+    try {
+      await transmitVoice(current, recording);
+    } catch {
+      if (!current.closed) addSystem('تعذر إرسال الرسالة الصوتية');
+    }
   };
 
   const ensureSocket = (): AppSocket => {
     if (socket) return socket;
-    const s: AppSocket = io(process.env.NEXT_PUBLIC_SERVER_URL!, {
+    const current: AppSocket = io(process.env.NEXT_PUBLIC_SERVER_URL!, {
       transports: ['websocket'],
       autoConnect: false,
     });
 
-    s.on('waiting', () => set({ status: 'searching' }));
+    current.on('waiting', () => set({ status: 'searching' }));
 
-    s.on('partner_found', () => {
+    current.on('partner_found', () => {
+      playMatchSound();
       closeSession();
-      const sess = startSession();
-      session = sess;
+      resetVoice();
+      const next = startSession();
+      session = next;
       set({ status: 'handshaking', fingerprint: null });
-      sess.cryptoP
-        .then((c) => {
-          if (!sess.closed) s.emit('key_exchange', { pub: c.publicKey });
+      next.cryptoP
+        .then((crypto) => {
+          if (!next.closed) current.emit('key_exchange', { pub: crypto.publicKey });
         })
-        .catch(() => fail(sess, 'تعذر بدء التشفير'));
+        .catch(() => failSession(next, 'تعذر بدء التشفير'));
     });
 
-    s.on('key_exchange', async ({ pub }) => {
-      const sess = session;
-      if (!sess) return;
+    current.on('key_exchange', async ({ pub }) => {
+      const active = session;
+      if (!active) return;
       try {
-        const c = await sess.cryptoP;
-        const fp = await c.establish(pub);
-        if (sess.closed) return;
-        sess.resolve();
-        set({ status: 'chatting', fingerprint: fp });
+        const crypto = await active.cryptoP;
+        const fingerprint = await crypto.establish(pub);
+        if (active.closed) return;
+        active.resolve();
+        set({ status: 'chatting', fingerprint });
       } catch {
-        fail(sess, 'فشل تأسيس التشفير');
+        failSession(active, 'فشل تأسيس التشفير');
       }
     });
 
-    s.on('message', async (m) => {
-      const sess = session;
-      if (!sess) return;
+    current.on('message', async (message) => {
+      const active = session;
+      if (!active) return;
       try {
-        await sess.ready;                    // لو وصلتك رسالة قبل ما التشفير يخلص
-        const c = await sess.cryptoP;
-        const text = await c.decryptText(m);
-        if (!sess.closed) addMsg('peer', text);
+        await active.ready;
+        const crypto = await active.cryptoP;
+        const text = await crypto.decryptText(message);
+        if (!active.closed) {
+          addText('peer', text);
+          if (shouldPlayIncomingSound()) playIncomingMessageSound();
+        }
       } catch {
-        if (!sess.closed) addMsg('system', 'وصلتك رسالة لا يمكن فتحها');
+        if (!active.closed) addSystem('وصلتك رسالة لا يمكن فتحها');
       }
     });
 
-    s.on('partner_left', () => {
-      closeSession();
-      addMsg('system', 'الطرف التاني غادر الشات');
-      set({ status: 'ended' });
+    current.on('voice_requested', () => {
+      if (get().status === 'chatting') {
+        set({ voiceState: reduceVoiceState(get().voiceState, { type: 'voice_requested' }) });
+      }
     });
 
-    s.on('disconnect', () => {
-      if (get().status === 'idle' || get().status === 'ended') return;
-      closeSession();
-      addMsg('system', 'انقطع الاتصال بالسيرفر');
-      set({ status: 'ended' });
+    current.on('voice_unlocked', () => {
+      if (get().status === 'chatting') {
+        set({ voiceState: reduceVoiceState(get().voiceState, { type: 'voice_unlocked' }) });
+      }
     });
 
-    s.on('connect_error', () => {
-      closeSession();
-      addMsg('system', 'تعذر الاتصال بالسيرفر');
-      set({ status: 'ended' });
+    current.on('voice_declined', () => {
+      if (get().status === 'chatting') {
+        set({ voiceState: reduceVoiceState(get().voiceState, { type: 'voice_declined' }) });
+      }
     });
 
-    socket = s;
-    return s;
+    current.on('voice', async (message) => {
+      const active = session;
+      if (!active || get().status !== 'chatting') return;
+      try {
+        await active.ready;
+        const crypto = await active.cryptoP;
+        const opened = await crypto.decryptVoice(message);
+        if (!active.closed) {
+          addVoice('peer', opened.audio, opened.mime, 0);
+          if (shouldPlayIncomingSound()) playIncomingMessageSound();
+        }
+      } catch {
+        if (!active.closed) addSystem('تعذر فتح رسالة صوتية');
+      }
+    });
+
+    current.on('partner_left', () => {
+      const wasActive = get().status !== 'ended';
+      closeSession();
+      resetVoice();
+      if (!wasActive) return;
+      addSystem('الطرف التاني غادر الشات');
+      set({ status: 'ended', fingerprint: null });
+    });
+
+    current.on('disconnect', () => {
+      const wasActive = get().status !== 'idle' && get().status !== 'ended';
+      closeSession();
+      resetVoice();
+      if (!wasActive) return;
+      addSystem('انقطع الاتصال بالسيرفر');
+      set({ status: 'ended', fingerprint: null });
+    });
+
+    current.on('connect_error', () => {
+      const wasActive = get().status !== 'ended';
+      closeSession();
+      resetVoice();
+      if (!wasActive) return;
+      addSystem('تعذر الاتصال بالسيرفر');
+      set({ status: 'ended', fingerprint: null });
+    });
+
+    socket = current;
+    return current;
   };
 
   return {
     status: 'idle',
     fingerprint: null,
     messages: [],
+    voiceState: 'locked',
+    recording: false,
+    recordingStartedAt: null,
+    voiceCooldownUntil: 0,
 
     findPartner: () => {
-      const st = get().status;
-      if (st === 'searching' || st === 'handshaking' || st === 'chatting') return;
-      const s = ensureSocket();
+      const status = get().status;
+      if (status === 'searching' || status === 'handshaking' || status === 'chatting') return;
+      unlockMatchSound();
+      const current = ensureSocket();
       closeSession();
+      resetVoice();
       set({ status: 'searching', fingerprint: null, messages: [] });
-      if (s.connected) {
-        s.emit('find_partner');
+      if (current.connected) {
+        current.emit('find_partner');
       } else {
-        s.once('connect', () => s.emit('find_partner'));
-        s.connect();
+        current.once('connect', () => current.emit('find_partner'));
+        current.connect();
       }
     },
 
     send: async (text) => {
-      const sess = session;
-      const t = text.trim();
-      if (!sess || !socket || get().status !== 'chatting' || !t) return false;
+      const active = session;
+      const trimmed = text.trim();
+      if (!active || !socket || get().status !== 'chatting' || !trimmed) return false;
       try {
-        const c = await sess.cryptoP;
-        const m = await c.encryptText(t);
-        if (sess.closed) return false;
-        socket.emit('message', m);
-        addMsg('me', t);
+        const crypto = await active.cryptoP;
+        const message = await crypto.encryptText(trimmed);
+        if (active.closed) return false;
+        socket.emit('message', message);
+        addText('me', trimmed);
         return true;
       } catch {
-        addMsg('system', 'تعذر إرسال الرسالة');
+        addSystem('تعذر إرسال الرسالة');
         return false;
       }
     },
@@ -171,12 +346,98 @@ export const useChat = create<ChatState>()((set, get) => {
     leave: () => {
       socket?.emit('leave');
       closeSession();
-      set({ status: 'ended' });
+      resetVoice();
+      set({ status: 'ended', fingerprint: null });
     },
 
     skip: () => {
       get().leave();
       get().findPartner();
+    },
+
+    requestVoice: () => {
+      if (get().status !== 'chatting' || get().voiceState !== 'locked') return;
+      set({ voiceState: reduceVoiceState(get().voiceState, { type: 'local_request' }) });
+      socket?.emit('voice_request');
+    },
+
+    respondVoice: (accept) => {
+      if (get().status !== 'chatting' || get().voiceState !== 'incoming') return;
+      const event: VoiceEvent = accept ? { type: 'local_accept' } : { type: 'local_decline' };
+      set({ voiceState: reduceVoiceState(get().voiceState, event) });
+      socket?.emit('voice_respond', { accept });
+    },
+
+    startRecording: async () => {
+      const active = session;
+      if (
+        !active ||
+        get().status !== 'chatting' ||
+        get().voiceState !== 'open' ||
+        recorder ||
+        Date.now() < get().voiceCooldownUntil
+      ) {
+        return;
+      }
+
+      let nextRecorder!: VoiceRecorder;
+      nextRecorder = new VoiceRecorder((recording) => {
+        void recording
+          .then((result) => finishRecording(nextRecorder, active, result))
+          .catch((error: unknown) => {
+            if (recorder === nextRecorder) recorder = null;
+            set({ recording: false, recordingStartedAt: null });
+            if (!active.closed) addSystem(recorderErrorText(error));
+          });
+      });
+      recorder = nextRecorder;
+      set({ recording: true, recordingStartedAt: null });
+      try {
+        await nextRecorder.start();
+        if (
+          recorder !== nextRecorder ||
+          active.closed ||
+          session !== active ||
+          get().status !== 'chatting'
+        ) {
+          await nextRecorder.cancel();
+          if (recorder === nextRecorder) recorder = null;
+          set({ recording: false, recordingStartedAt: null });
+          return;
+        }
+        set({ recordingStartedAt: Date.now() });
+      } catch (error) {
+        if (recorder === nextRecorder) recorder = null;
+        set({ recording: false, recordingStartedAt: null });
+        addSystem(recorderErrorText(error));
+      }
+    },
+
+    stopAndSendVoice: async () => {
+      const active = session;
+      const currentRecorder = recorder;
+      if (!active || !currentRecorder || !get().recording) return;
+      try {
+        const recording = await currentRecorder.stop();
+        await finishRecording(currentRecorder, active, recording);
+      } catch (error) {
+        if (recorder === currentRecorder) recorder = null;
+        set({ recording: false, recordingStartedAt: null });
+        if (!active.closed) addSystem(recorderErrorText(error));
+      }
+    },
+
+    cancelRecording: async () => {
+      const currentRecorder = recorder;
+      recorder = null;
+      set({ recording: false, recordingStartedAt: null });
+      if (currentRecorder) {
+        try {
+          await currentRecorder.cancel();
+        } catch {
+          addSystem('تعذر إيقاف الميكروفون');
+        }
+      }
     },
   };
 });

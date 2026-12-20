@@ -6,7 +6,6 @@ import { ChatModule } from './chat/chat.module.js';
 import { validateEnvironment } from '../config/validate-environment.js';
 import { HealthController } from '../health/health.controller.js';
 import { MatchingModule } from './matching/matching.module.js';
-import { ModerationModule } from './moderation/moderation.module.js';
 import { RedisModule } from '../redis/redis.module.js';
 
 @Module({
@@ -36,7 +35,6 @@ import { RedisModule } from '../redis/redis.module.js';
     }),
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 100 }]),
     MatchingModule,
-    ModerationModule,
     RedisModule,
     MatchingModule,
     ChatModule,

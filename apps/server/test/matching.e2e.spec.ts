@@ -8,7 +8,7 @@ import { AppModule } from '../src/modules/app.module.js';
 import { RedisService } from '../src/redis/redis.service.js';
 import { randomBytes } from 'node:crypto';
 import { MAX_TEXT_CT_BYTES } from '@tayf/shared';
-
+import { MAX_VOICE_BYTES } from '@tayf/shared';
 let app: NestNodeApplication;
 let redis: Redis;
 let url: string;
@@ -230,5 +230,168 @@ describe('chat relay', () => {
     }
     await new Promise((r) => setTimeout(r, 700));
     expect(received).toBe(30);
+  });
+});
+async function bothKeys(a: Socket, b: Socket) {
+  const gotB = waitFor(b, 'key_exchange');
+  a.emit('key_exchange', { pub: pub() });
+  await gotB;
+  const gotA = waitFor(a, 'key_exchange');
+  b.emit('key_exchange', { pub: pub() });
+  await gotA;
+}
+
+const vp = (n = 0, size = 2000) => ({ iv: randomBytes(12), ct: randomBytes(size), n });
+
+describe('voice consent and relay', () => {
+  async function openVoice(a: Socket, b: Socket) {
+    const requested = waitFor(b, 'voice_requested');
+    a.emit('voice_request');
+    await requested;
+    const unlocked = Promise.all([waitFor(a, 'voice_unlocked'), waitFor(b, 'voice_unlocked')]);
+    b.emit('voice_respond', { accept: true });
+    await unlocked;
+  }
+
+  it('ignores requests before key exchange and sends valid requests only to the peer', async () => {
+    const { a, b } = await pair();
+    const noRequest = noEvent(b, 'voice_requested');
+    a.emit('voice_request');
+    await noRequest;
+    await bothKeys(a, b);
+
+    const requested = waitFor(b, 'voice_requested');
+    const noEcho = noEvent(a, 'voice_requested');
+    a.emit('voice_request');
+    await requested;
+    const duplicate = noEvent(b, 'voice_requested');
+    a.emit('voice_request');
+    await Promise.all([noEcho, duplicate]);
+  });
+
+  it('accepts consent, relays only ciphertext fields, and never echoes', async () => {
+    const { a, b } = await pair();
+    await bothKeys(a, b);
+    await openVoice(a, b);
+    const message = vp(9, 3000);
+    const received = waitFor(b, 'voice');
+    const noEcho = noEvent(a, 'voice');
+    a.emit('voice', { ...message, mime: 'audio/webm', extra: 'x' });
+    const relayed = await received;
+    expect(Object.keys(relayed).sort()).toEqual(['ct', 'iv', 'n']);
+    expect(relayed.n).toBe(message.n);
+    expect(Buffer.from(relayed.iv).equals(message.iv)).toBe(true);
+    expect(Buffer.from(relayed.ct).equals(message.ct)).toBe(true);
+    await noEcho;
+  });
+
+  it('declines, prevents the requester from retrying, and lets the decliner ask later', async () => {
+    const { a, b } = await pair();
+    await bothKeys(a, b);
+    const requested = waitFor(b, 'voice_requested');
+    a.emit('voice_request');
+    await requested;
+
+    const declined = waitFor(a, 'voice_declined');
+    const noDeclineEcho = noEvent(b, 'voice_declined');
+    b.emit('voice_respond', { accept: false });
+    await Promise.all([declined, noDeclineEcho]);
+
+    const noVoiceAtB = noEvent(b, 'voice');
+    a.emit('voice', vp());
+    await noVoiceAtB;
+    const noVoiceAtA = noEvent(a, 'voice');
+    b.emit('voice', vp());
+    await noVoiceAtA;
+
+    const retryDeclined = waitFor(a, 'voice_declined');
+    a.emit('voice_request');
+    await retryDeclined;
+
+    const bRequest = waitFor(a, 'voice_requested');
+    b.emit('voice_request');
+    await bRequest;
+    const unlocked = Promise.all([waitFor(a, 'voice_unlocked'), waitFor(b, 'voice_unlocked')]);
+    a.emit('voice_respond', { accept: true });
+    await unlocked;
+  });
+
+  it('opens when both ask and ignores absent, self, and malformed responses', async () => {
+    const { a, b } = await pair();
+    await bothKeys(a, b);
+    const noUnlock = Promise.all([noEvent(a, 'voice_unlocked'), noEvent(b, 'voice_unlocked')]);
+    a.emit('voice_respond', { accept: true });
+    a.emit('voice_request');
+    a.emit('voice_respond', { accept: true });
+    b.emit('voice_respond', { accept: 'yes' });
+    await noUnlock;
+
+    const unlocked = Promise.all([waitFor(a, 'voice_unlocked'), waitFor(b, 'voice_unlocked')]);
+    b.emit('voice_request');
+    await unlocked;
+  });
+
+  it.each([
+    ['bad iv length', () => ({ iv: randomBytes(8), ct: randomBytes(2000), n: 0 })],
+    ['ct too short', () => ({ iv: randomBytes(12), ct: randomBytes(8), n: 0 })],
+    ['ct too large', () => ({ iv: randomBytes(12), ct: randomBytes(MAX_VOICE_BYTES + 1), n: 0 })],
+    ['negative counter', () => ({ iv: randomBytes(12), ct: randomBytes(2000), n: -1 })],
+    ['non-binary ct', () => ({ iv: randomBytes(12), ct: 'hello', n: 0 })],
+  ])('drops invalid voice payloads: %s', async (_name, make) => {
+    const { a, b } = await pair();
+    await bothKeys(a, b);
+    await openVoice(a, b);
+    const noVoice = noEvent(b, 'voice');
+    a.emit('voice', make());
+    await noVoice;
+  });
+
+  it('enforces the voice cooldown', async () => {
+    const { a, b } = await pair();
+    await bothKeys(a, b);
+    await openVoice(a, b);
+    let received = 0;
+    b.on('voice', () => received++);
+    a.emit('voice', vp(0));
+    a.emit('voice', vp(1));
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect(received).toBe(1);
+  });
+
+  it('does not leak consent or voice to another chat', async () => {
+    const first = await pair();
+    const second = await pair();
+    await bothKeys(first.a, first.b);
+    await openVoice(first.a, first.b);
+    const noVoiceA = noEvent(second.a, 'voice');
+    const noVoiceB = noEvent(second.b, 'voice');
+    const noUnlock = Promise.all([
+      noEvent(second.a, 'voice_unlocked'),
+      noEvent(second.b, 'voice_unlocked'),
+    ]);
+    first.a.emit('voice', vp());
+    await Promise.all([noVoiceA, noVoiceB, noUnlock]);
+  });
+
+  it('clears consent when a chat ends', async () => {
+    const { a, b } = await pair();
+    await bothKeys(a, b);
+    await openVoice(a, b);
+    const left = waitFor(a, 'partner_left');
+    b.emit('leave');
+    await left;
+
+    const c = await connect();
+    const waiting = waitFor(c, 'waiting');
+    c.emit('find_partner');
+    await waiting;
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    const found = Promise.all([waitFor(a, 'partner_found'), waitFor(c, 'partner_found')]);
+    a.emit('find_partner');
+    await found;
+    await bothKeys(a, c);
+    const noVoice = noEvent(c, 'voice');
+    a.emit('voice', vp());
+    await noVoice;
   });
 });

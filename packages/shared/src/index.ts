@@ -1,9 +1,14 @@
+export { MAX_VOICE_BYTES, MAX_VOICE_SECONDS, VOICE_COOLDOWN_MS } from './constants.js';
+
 export interface ClientToServerEvents {
   ping: () => void;
   find_partner: () => void;
   leave: () => void;
   key_exchange: (p: { pub: Bytes }) => void;
   message: (p: { iv: Bytes; ct: Bytes; n: number }) => void;
+  voice_request: () => void;
+  voice_respond: (p: { accept: boolean }) => void;
+  voice: (p: { iv: Bytes; ct: Bytes; n: number }) => void;
 }
 
 export interface ServerToClientEvents {
@@ -13,6 +18,10 @@ export interface ServerToClientEvents {
   partner_left: () => void;
   key_exchange: (p: { pub: Bytes }) => void;
   message: (p: { iv: Bytes; ct: Bytes; n: number }) => void;
+  voice_requested: () => void;
+  voice_unlocked: () => void;
+  voice_declined: () => void;
+  voice: (p: { iv: Bytes; ct: Bytes; n: number }) => void;
 }
 
 // AES-GCM encryption/decryption

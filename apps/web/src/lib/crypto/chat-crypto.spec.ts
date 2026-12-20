@@ -101,4 +101,82 @@ describe('ChatCrypto', () => {
     await expect(a.encryptText('')).rejects.toThrow(ChatCryptoError);
     await expect(a.encryptText('x'.repeat(4001))).rejects.toThrow(ChatCryptoError);
   });
+
+  it('round-trips voice bytes and preserves mime in both directions', async () => {
+    const { a, b } = await pair();
+    const audio = crypto.getRandomValues(new Uint8Array(4096));
+    const message = await a.encryptVoice(audio, 'audio/webm;codecs=opus');
+    const opened = await b.decryptVoice(message);
+    expect(opened.mime).toBe('audio/webm;codecs=opus');
+    expect(opened.audio).toEqual(audio);
+
+    const reply = await b.encryptVoice(new Uint8Array([1, 2, 3]), 'audio/mp4');
+    const openedReply = await a.decryptVoice(reply);
+    expect(openedReply.mime).toBe('audio/mp4');
+    expect(openedReply.audio).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it('pads voice plaintext to hide small length differences', async () => {
+    const { a } = await pair();
+    const short = await a.encryptVoice(new Uint8Array(5), 'audio/webm');
+    const longer = await a.encryptVoice(new Uint8Array(30), 'audio/webm');
+    expect(short.ct.length).toBe(longer.ct.length);
+  });
+
+  it('detects voice tampering and rejects replayed voice messages', async () => {
+    const { a, b } = await pair();
+    const tampered = await a.encryptVoice(new Uint8Array([1, 2]), 'audio/ogg');
+    tampered.ct[0] = tampered.ct[0]! ^ 1;
+    await expect(b.decryptVoice(tampered)).rejects.toThrow(ChatCryptoError);
+
+    const message = await a.encryptVoice(new Uint8Array([3, 4]), 'audio/ogg');
+    await b.decryptVoice(message);
+    await expect(b.decryptVoice(message)).rejects.toThrow(ChatCryptoError);
+  });
+
+  it('rejects out-of-order voice messages', async () => {
+    const { a, b } = await pair();
+    const first = await a.encryptVoice(new Uint8Array([1]), 'audio/webm');
+    const second = await a.encryptVoice(new Uint8Array([2]), 'audio/webm');
+    await expect(b.decryptVoice(second)).resolves.toMatchObject({ audio: new Uint8Array([2]) });
+    await expect(b.decryptVoice(first)).rejects.toThrow(ChatCryptoError);
+  });
+
+  it('does not open text as voice or voice as text', async () => {
+    const { a, b } = await pair();
+    const text = await a.encryptText('not voice');
+    await expect(b.decryptVoice(text)).rejects.toThrow(ChatCryptoError);
+    const voice = await a.encryptVoice(new Uint8Array([1]), 'audio/webm');
+    await expect(b.decryptText(voice)).rejects.toThrow(ChatCryptoError);
+  });
+
+  it('rejects oversized voice without consuming the next counter', async () => {
+    const { a } = await pair();
+    await expect(a.encryptVoice(new Uint8Array(400_000), 'audio/webm')).rejects.toThrow(
+      ChatCryptoError,
+    );
+    expect((await a.encryptText('next')).n).toBe(0);
+  });
+
+  it('rejects malformed voice layouts and unsupported mime types', async () => {
+    const { a, b } = await pair();
+    const malformed = await a.seal(MsgType.Voice, new Uint8Array([8, 1, 2]));
+    await expect(b.decryptVoice(malformed)).rejects.toThrow(ChatCryptoError);
+
+    const unsupportedMime = new TextEncoder().encode('video/webm');
+    const unsupported = await a.seal(
+      MsgType.Voice,
+      new Uint8Array([unsupportedMime.length, ...unsupportedMime, 1]),
+    );
+    await expect(b.decryptVoice(unsupported)).rejects.toThrow(ChatCryptoError);
+  });
+
+  it('rejects empty audio and invalid mime values', async () => {
+    const { a } = await pair();
+    await expect(a.encryptVoice(new Uint8Array(), 'audio/webm')).rejects.toThrow(ChatCryptoError);
+    await expect(a.encryptVoice(new Uint8Array([1]), '')).rejects.toThrow(ChatCryptoError);
+    await expect(a.encryptVoice(new Uint8Array([1]), 'application/octet-stream')).rejects.toThrow(
+      ChatCryptoError,
+    );
+  });
 });
