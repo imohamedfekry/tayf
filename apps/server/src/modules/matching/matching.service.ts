@@ -1,5 +1,5 @@
-import { Inject, Injectable, OnModuleInit } from '@nestjs/common';
-import type { Redis } from 'ioredis';
+import { Injectable, OnModuleInit } from '@nestjs/common';
+import { RedisService } from '../../redis/redis.service.js';
 const QUEUE = 'q:wait';
 const WAIT_TTL = 60; // seconds
 const MATCH_OR_WAIT = `
@@ -17,19 +17,22 @@ return false
 `;
 @Injectable()
 export class MatchingService implements OnModuleInit {
-  constructor(@Inject('REDIS') private readonly redis: Redis) {}
+  constructor(private readonly redis: RedisService) {}
 
   onModuleInit() {
-    this.redis.defineCommand('matchOrWait', { numberOfKeys: 1, lua: MATCH_OR_WAIT });
+    this.redis.client.defineCommand('matchOrWait', {
+      numberOfKeys: 1,
+      lua: MATCH_OR_WAIT,
+    });
   }
 
-  /** يرجّع id الشريك لو اتوصّلت، أو null لو دخلت الطابور */
+  /** returns the partner's ID if matched, or null if queued */
   async matchOrWait(id: string): Promise<string | null> {
-    const r = await (this.redis as any).matchOrWait(QUEUE, id, WAIT_TTL);
+    const r = await (this.redis.client as any).matchOrWait(QUEUE, id, WAIT_TTL);
     return r || null;
   }
 
   async cancel(id: string): Promise<void> {
-    await this.redis.multi().lrem(QUEUE, 0, id).del(`w:${id}`).exec();
+    await this.redis.client.multi().lrem(QUEUE, 0, id).del(`w:${id}`).exec();
   }
 }

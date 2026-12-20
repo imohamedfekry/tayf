@@ -1,7 +1,7 @@
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
 import { NodeAdapter } from '@nestjs/platform-node';
-import { AppModule } from './app.module.js';
+import { AppModule } from './modules/app.module.js';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, new NodeAdapter(), {

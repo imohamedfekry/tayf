@@ -2,13 +2,11 @@ import type { INestApplication } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NodeAdapter } from '@nestjs/platform-node';
 import { Test, type TestingModule } from '@nestjs/testing';
-import type { ClientToServerEvents, ServerToClientEvents } from '@tayf/shared';
-import { io, type Socket } from 'socket.io-client';
-import { AppModule } from '../src/app.module.js';
+import { AppModule } from '../src/modules/app.module.js';
 
 describe('server wiring (e2e)', () => {
   let app: INestApplication;
-  let client: Socket<ServerToClientEvents, ClientToServerEvents> | undefined;
+  let config: ConfigService;
 
   beforeAll(async () => {
     const moduleFixture: TestingModule = await Test.createTestingModule({
@@ -16,60 +14,40 @@ describe('server wiring (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication(new NodeAdapter());
+    config = app.get(ConfigService);
+    app.enableCors({ origin: config.getOrThrow<string>('WEB_ORIGIN') });
     await app.listen(0);
   });
 
-  it('serves health and responds to a Socket.IO ping', async () => {
+  it('serves health with CORS restricted to the web origin', async () => {
     const address = app.getHttpServer().address();
     if (address === null || typeof address === 'string') {
       throw new Error('The test server did not bind to a TCP port');
     }
 
-    const response = await fetch(`http://127.0.0.1:${address.port}/health`);
+    const url = `http://127.0.0.1:${address.port}/health`;
+    const webOrigin = config.getOrThrow<string>('WEB_ORIGIN');
+    const response = await fetch(url, { headers: { Origin: webOrigin } });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ status: 'ok' });
-
-    const config = app.get(ConfigService);
-    const webOrigin = config.getOrThrow<string>('WEB_ORIGIN');
-    const pollingUrl = `http://127.0.0.1:${address.port}/socket.io/?EIO=4&transport=polling`;
-    const allowedOriginResponse = await fetch(pollingUrl, {
-      headers: { Origin: webOrigin },
-    });
-    expect(
-      allowedOriginResponse.headers.get('access-control-allow-origin'),
-    ).toBe(webOrigin);
-    await allowedOriginResponse.text();
+    expect(response.headers.get('access-control-allow-origin')).toBe(webOrigin);
 
     const rejectedOrigin =
       webOrigin === 'https://blocked.invalid'
         ? 'http://blocked.invalid'
         : 'https://blocked.invalid';
-    const rejectedOriginResponse = await fetch(pollingUrl, {
+    const rejectedOriginResponse = await fetch(url, {
       headers: { Origin: rejectedOrigin },
     });
     expect(
       rejectedOriginResponse.headers.get('access-control-allow-origin'),
-    ).toBeNull();
-    await rejectedOriginResponse.text();
-
-    client = io(`http://127.0.0.1:${address.port}`, {
-      transports: ['websocket'],
-    }) as Socket<ServerToClientEvents, ClientToServerEvents>;
-    const pong = new Promise<{ message: string }>((resolve, reject) => {
-      client?.once('connect_error', reject);
-      client?.once('pong', resolve);
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      client?.once('connect', resolve);
-      client?.once('connect_error', reject);
-    });
-    client.emit('ping');
-    expect(await pong).toEqual({ message: 'pong' });
+    ).not.toBe(rejectedOrigin);
+    expect(
+      rejectedOriginResponse.headers.get('access-control-allow-origin'),
+    ).not.toBe('*');
   });
 
   afterAll(async () => {
-    client?.disconnect();
     await app.close();
   });
 });

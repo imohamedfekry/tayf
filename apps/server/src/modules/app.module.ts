@@ -3,12 +3,11 @@ import { ConfigModule } from '@nestjs/config';
 import { LoggerModule } from 'nestjs-pino';
 import { ThrottlerModule } from '@nestjs/throttler';
 import { ChatModule } from './chat/chat.module.js';
-import { validateEnvironment } from './config/validate-environment.js';
-import { HealthController } from './health/health.controller.js';
+import { validateEnvironment } from '../config/validate-environment.js';
+import { HealthController } from '../health/health.controller.js';
 import { MatchingModule } from './matching/matching.module.js';
 import { ModerationModule } from './moderation/moderation.module.js';
-import { RedisModule } from './redis/redis.module.js';
-import { PingGateway } from './websocket/ping.gateway.js';
+import { RedisModule } from '../redis/redis.module.js';
 
 @Module({
   imports: [
@@ -37,11 +36,11 @@ import { PingGateway } from './websocket/ping.gateway.js';
     }),
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 100 }]),
     MatchingModule,
-    ChatModule,
     ModerationModule,
     RedisModule,
+    MatchingModule,
+    ChatModule,
   ],
   controllers: [HealthController],
-  providers: [PingGateway],
 })
 export class AppModule {}
