@@ -18,11 +18,19 @@ export class RedisService implements OnModuleDestroy {
         });
     }
 
-async onModuleDestroy(): Promise<void> {
-  try {
-    await this.client.quit();  
-  } catch {
-    this.client.disconnect();  
-  }
-}
+    duplicate(): Redis {
+        const client = this.client.duplicate({ lazyConnect: true });
+        client.on('error', (error: Error) => {
+            console.error('[redis]', error.message);
+        });
+        return client;
+    }
+
+    async onModuleDestroy(): Promise<void> {
+        try {
+            await this.client.quit();
+        } catch {
+            this.client.disconnect();
+        }
+    }
 }

@@ -1,4 +1,5 @@
 import { IV_BYTES, MAX_VOICE_BYTES, PUB_KEY_BYTES } from '@tayf/shared';
+import type { ContactSeed } from './contact-crypto.js';
 
 type U8 = Uint8Array<ArrayBuffer>; // محتاج TypeScript 5.7 أو أحدث
 
@@ -10,8 +11,9 @@ const ECDH = { name: 'ECDH', namedCurve: 'P-256' } as const;
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
-export const MsgType = { Text: 1, Voice: 2 } as const;
+export const MsgType = { Text: 1, Voice: 2, Proof: 3 } as const;
 export type MsgType = (typeof MsgType)[keyof typeof MsgType];
+export type ChatRole = 0 | 1;
 
 export type Sealed = { iv: U8; ct: U8; n: number };
 export type SealedInput = {
@@ -81,8 +83,10 @@ export class ChatCrypto {
   readonly publicKey: U8;
   private priv: CryptoKey | null;
   private key: CryptoKey | null = null;
-  private myRole: 0 | 1 = 0;
-  private peerRole: 0 | 1 = 1;
+  private contactSeed: ContactSeed | null = null;
+  private transcriptBytes: U8 | null = null;
+  private roleValue: ChatRole = 0;
+  private peerRole: ChatRole = 1;
   private sendN = 0;
   private lastRecvN = -1;
   private sealChain: Promise<unknown> = Promise.resolve();
@@ -91,6 +95,20 @@ export class ChatCrypto {
   private constructor(priv: CryptoKey, pub: U8) {
     this.priv = priv;
     this.publicKey = pub;
+  }
+
+  get myRole(): ChatRole {
+    if (!this.transcriptBytes) throw new ChatCryptoError('not established');
+    return this.roleValue;
+  }
+
+  get role(): ChatRole {
+    return this.myRole;
+  }
+
+  get transcript(): U8 {
+    if (!this.transcriptBytes) throw new ChatCryptoError('not established');
+    return toU8(this.transcriptBytes);
   }
 
   static async create(): Promise<ChatCrypto> {
@@ -125,19 +143,41 @@ export class ChatCrypto {
     const transcript = concat(lo, hi);
     const salt = new Uint8Array(await crypto.subtle.digest('SHA-256', transcript));
 
-    const hkdf = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
-    bits.fill(0);
-    this.key = await crypto.subtle.deriveKey(
-      { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('tayf/v1/chat-key') },
-      hkdf,
-      { name: 'AES-GCM', length: 256 },
-      false,
-      ['encrypt', 'decrypt'],
-    );
+    let seedBits: U8 | null = null;
+    try {
+      const hkdf = await crypto.subtle.importKey('raw', bits, 'HKDF', false, [
+        'deriveKey',
+        'deriveBits',
+      ]);
+      const chatKey = await crypto.subtle.deriveKey(
+        { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('tayf/v1/chat-key') },
+        hkdf,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt'],
+      );
+      seedBits = new Uint8Array(
+        await crypto.subtle.deriveBits(
+          { name: 'HKDF', hash: 'SHA-256', salt, info: enc.encode('tayf/v1/contact-seed') },
+          hkdf,
+          256,
+        ),
+      );
+      const contactSeed = await crypto.subtle.importKey('raw', seedBits, 'HKDF', false, [
+        'deriveKey',
+        'deriveBits',
+      ]);
+      this.key = chatKey;
+      this.contactSeed = contactSeed;
+    } finally {
+      bits.fill(0);
+      seedBits?.fill(0);
+    }
 
     // الدور بيتحدد من ترتيب المفتاحين، فالطرفين يتفقوا من غير كلام
-    this.myRole = order < 0 ? 0 : 1;
+    this.roleValue = order < 0 ? 0 : 1;
     this.peerRole = order < 0 ? 1 : 0;
+    this.transcriptBytes = transcript;
     this.priv = null; // مش محتاجينه تاني
 
     const fp = await crypto.subtle.digest(
@@ -170,6 +210,19 @@ export class ChatCrypto {
 
   async decryptText(m: SealedInput): Promise<string> {
     return dec.decode(await this.open(MsgType.Text, m));
+  }
+
+  encryptProof(proof: Uint8Array): Promise<Sealed> {
+    if (proof.length !== 32) {
+      return Promise.reject(new ChatCryptoError('invalid proof length'));
+    }
+    return this.seal(MsgType.Proof, proof);
+  }
+
+  async decryptProof(m: SealedInput): Promise<U8> {
+    const proof = await this.open(MsgType.Proof, m);
+    if (proof.length !== 32) throw new ChatCryptoError('invalid proof length');
+    return proof;
   }
 
   encryptVoice(audio: Uint8Array, mime: string): Promise<Sealed> {
@@ -214,6 +267,17 @@ export class ChatCrypto {
     this.key = null;
   }
 
+  takeContactSeed(): ContactSeed {
+    if (!this.contactSeed) throw new ChatCryptoError('contact seed unavailable');
+    const seed = this.contactSeed;
+    this.contactSeed = null;
+    return seed;
+  }
+
+  discardContactSeed(): void {
+    this.contactSeed = null;
+  }
+
   private requireKey(): CryptoKey {
     if (!this.key) throw new ChatCryptoError('not established');
     return this.key;
@@ -226,7 +290,7 @@ export class ChatCrypto {
     const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
     const ct = new Uint8Array(
       await crypto.subtle.encrypt(
-        { name: 'AES-GCM', iv, additionalData: aad(this.myRole, type, n) },
+        { name: 'AES-GCM', iv, additionalData: aad(this.roleValue, type, n) },
         key,
         pad(plain),
       ),

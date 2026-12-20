@@ -16,13 +16,13 @@ const statusLabels: Record<Status, string> = {
   searching: 'جاري البحث',
   handshaking: 'تأمين الاتصال',
   chatting: 'متصل',
+  reconnecting: 'استعادة الاتصال',
   ended: 'انتهت المحادثة',
 };
 
 export default function ChatTest() {
   const {
     status,
-    fingerprint,
     messages,
     voiceState,
     recording,
@@ -40,6 +40,15 @@ export default function ChatTest() {
     sendVoiceDraft,
     discardVoiceDraft,
     cancelRecording,
+    keepState,
+    keepOffer,
+    contacts,
+    onlineContactIds,
+    pendingContactInvite,
+    requestKeep,
+    respondKeep,
+    inviteContact,
+    respondContactInvite,
   } = useChat();
   const [text, setText] = useState('');
   const [now, setNow] = useState(Date.now());
@@ -52,8 +61,14 @@ export default function ChatTest() {
   const voiceRequestDialog = useRef<HTMLDivElement | null>(null);
   const keepMessagesAtBottom = useRef(true);
   const isChatting = status === 'chatting';
-  const busy = status === 'searching' || status === 'handshaking';
+  const busy =
+    status === 'searching' ||
+    status === 'handshaking' ||
+    status === 'reconnecting';
   const skipConfirming = skipConfirmUntil !== null && skipConfirmUntil > now;
+  const showKeepPanel =
+    keepOffer !== null ||
+    (isChatting && keepState.kind !== 'hidden' && keepState.kind !== 'expired');
   const statusMark: StatusMarkStatus = busy
     ? 'running'
     : isChatting
@@ -381,6 +396,70 @@ export default function ChatTest() {
       </section>
 
       <footer className="chat-footer">
+        {showKeepPanel && (
+          <section className="chat-keep-panel" aria-live="polite">
+            {keepState.kind === 'available' && (
+              <>
+                {keepOffer ? (
+                  <p>
+                    انتهت المحادثة. ما زال بإمكانكما حفظ جهة الاتصال لمدة{' '}
+                    {Math.ceil(Math.max(0, keepOffer.deadlineAt - now) / 60_000)} دقيقة.
+                  </p>
+                ) : (
+                  <p>يمكنك الآن إرسال دعوة لحفظ جهة الاتصال دون إنهاء المحادثة.</p>
+                )}
+                <button type="button" className="chat-control-primary" onClick={requestKeep}>
+                  {keepOffer ? 'البقاء على تواصل' : 'إرسال دعوة جهة اتصال'}
+                </button>
+              </>
+            )}
+            {keepState.kind === 'requesting' && <p>بانتظار موافقة الطرف الآخر…</p>}
+            {keepState.kind === 'incoming' && (
+              <>
+                <p>الطرف الآخر يريد حفظ جهة الاتصال.</p>
+                <button
+                  type="button"
+                  className="chat-control-primary"
+                  onClick={() => respondKeep(true)}
+                >
+                  موافقة
+                </button>
+                <button
+                  type="button"
+                  className="chat-control-secondary"
+                  onClick={() => respondKeep(false)}
+                >
+                  ليس الآن
+                </button>
+              </>
+            )}
+            {keepState.kind === 'declined' && <p>لم يوافق الطرف الآخر على دعوة جهة الاتصال.</p>}
+            {keepState.kind === 'confirmed' && (
+              <p>تمت الموافقة. جارٍ التحقق من جهة الاتصال وحفظها على هذا الجهاز…</p>
+            )}
+          </section>
+        )}
+
+        {pendingContactInvite && (
+          <section className="chat-keep-panel" aria-live="polite">
+            <p>هناك دعوة محادثة جديدة.</p>
+            <button
+              type="button"
+              className="chat-control-primary"
+              onClick={() => respondContactInvite(true)}
+            >
+              قبول الدعوة
+            </button>
+            <button
+              type="button"
+              className="chat-control-secondary"
+              onClick={() => respondContactInvite(false)}
+            >
+              رفض
+            </button>
+          </section>
+        )}
+
         {isChatting &&
           (voiceState === 'requesting' ||
             voiceState === 'incoming' ||
@@ -639,7 +718,9 @@ export default function ChatTest() {
                 {busy
                   ? status === 'searching'
                     ? 'جاري البحث عن شخص…'
-                    : 'جارٍ تأمين المحادثة…'
+                    : status === 'reconnecting'
+                      ? 'جارٍ استعادة الاتصال…'
+                      : 'جارٍ تأمين المحادثة…'
                   : status === 'ended'
                     ? 'ابدأ محادثة جديدة'
                     : 'ابدأ محادثة'}
@@ -652,6 +733,32 @@ export default function ChatTest() {
             </button>
           )}
         </div>
+        {contacts.length > 0 && (
+          <details className="chat-contacts">
+            <summary>
+              جهات الاتصال المحفوظة ({contacts.length})
+              {onlineContactIds.size > 0 && `، ${onlineContactIds.size} متصل الآن`}
+            </summary>
+            <ul>
+              {contacts.map((contact) => (
+                <li key={contact.id}>
+                  <span>{contact.nickname || 'جهة اتصال'}</span>
+                  <span className="chat-contact-status">
+                    {onlineContactIds.has(contact.id) ? 'متصل' : 'غير متصل'}
+                  </span>
+                  <button
+                    type="button"
+                    className="chat-contact-invite"
+                    disabled={!onlineContactIds.has(contact.id) || busy || isChatting}
+                    onClick={() => void inviteContact(contact.id)}
+                  >
+                    دعوة
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
       </footer>
       {voiceRequestOpen &&
         typeof document !== 'undefined' &&

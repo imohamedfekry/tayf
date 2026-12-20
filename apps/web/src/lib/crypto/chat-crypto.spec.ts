@@ -15,6 +15,38 @@ describe('ChatCrypto', () => {
     expect(fa).toMatch(/^([0-9A-F]{4} ){5}[0-9A-F]{4}$/);
   });
 
+  it('exposes matching canonical transcripts and complementary roles', async () => {
+    const { a, b } = await pair();
+    const first = a.publicKey.findIndex((value, index) => value !== b.publicKey[index]);
+    const aFirst = first < 0 || a.publicKey[first]! < b.publicKey[first]!;
+    const expected = new Uint8Array([
+      ...(aFirst ? a.publicKey : b.publicKey),
+      ...(aFirst ? b.publicKey : a.publicKey),
+    ]);
+    expect(a.transcript).toEqual(b.transcript);
+    expect(a.myRole).not.toBe(b.myRole);
+    expect(a.transcript).toEqual(expected);
+  });
+
+  it('transfers the non-extractable contact seed once and retains it through destroy', async () => {
+    const a = await ChatCrypto.create();
+    const b = await ChatCrypto.create();
+    await a.establish(b.publicKey);
+    a.destroy();
+    const seed = a.takeContactSeed();
+    expect(seed.algorithm.name).toBe('HKDF');
+    expect(seed.extractable).toBe(false);
+    expect(() => a.takeContactSeed()).toThrow(ChatCryptoError);
+  });
+
+  it('allows discarding an untaken contact seed', async () => {
+    const a = await ChatCrypto.create();
+    const b = await ChatCrypto.create();
+    await a.establish(b.publicKey);
+    a.discardContactSeed();
+    expect(() => a.takeContactSeed()).toThrow(ChatCryptoError);
+  });
+
   it('round-trips text in both directions (Arabic + emoji)', async () => {
     const { a, b } = await pair();
     const t1 = 'أهلاً يا غريب 👋';
@@ -63,6 +95,14 @@ describe('ChatCrypto', () => {
     const { a, b } = await pair();
     const m = await a.encryptText('text');
     await expect(b.open(MsgType.Voice, m)).rejects.toThrow(ChatCryptoError);
+  });
+
+  it('round-trips proof messages without accepting them as text', async () => {
+    const { a, b } = await pair();
+    const proof = crypto.getRandomValues(new Uint8Array(32));
+    const message = await a.encryptProof(proof);
+    expect(await b.decryptProof(message)).toEqual(proof);
+    await expect(b.decryptText(message)).rejects.toThrow(ChatCryptoError);
   });
 
   it('cannot read messages from another chat', async () => {

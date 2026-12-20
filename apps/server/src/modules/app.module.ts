@@ -7,6 +7,7 @@ import { validateEnvironment } from '../config/validate-environment.js';
 import { HealthController } from '../health/health.controller.js';
 import { MatchingModule } from './matching/matching.module.js';
 import { RedisModule } from '../redis/redis.module.js';
+import { StoresModule } from '../storage/stores.module.js';
 
 @Module({
   imports: [
@@ -36,8 +37,8 @@ import { RedisModule } from '../redis/redis.module.js';
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 100 }]),
     MatchingModule,
     RedisModule,
-    MatchingModule,
     ChatModule,
+    StoresModule,
   ],
   controllers: [HealthController],
 })

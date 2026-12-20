@@ -51,6 +51,6 @@ export class MatchingService implements OnModuleInit {
   }
 
   async cancel(id: string): Promise<void> {
-    await this.redis.client.multi().zrem(QUEUE, 0, id).del(`w:${id}`).exec();
+    await this.redis.client.multi().zrem(QUEUE, id).del(`w:${id}`).exec();
   }
 }

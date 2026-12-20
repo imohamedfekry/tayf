@@ -6,9 +6,10 @@ import type { Redis } from 'ioredis';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { AppModule } from '../src/modules/app.module.js';
 import { RedisService } from '../src/redis/redis.service.js';
+import { MatchingGateway } from '../src/modules/matching/matching.gateway.js';
 import { randomBytes } from 'node:crypto';
-import { MAX_TEXT_CT_BYTES } from '@tayf/shared';
-import { MAX_VOICE_BYTES } from '@tayf/shared';
+import { KEEP_MIN_MESSAGES, MAX_TEXT_CT_BYTES, MAX_VOICE_BYTES } from '@tayf/shared';
+import { storageKeys } from '../src/storage/storage.constants.js';
 let app: NestNodeApplication;
 let redis: Redis;
 let url: string;
@@ -47,7 +48,8 @@ beforeAll(async () => {
 
 beforeEach(async () => {
   const keys = await redis.keys('w:*');
-  await redis.del('q:wait', ...keys);
+  const storageKeys = await redis.keys('tayf:storage:v1:*');
+  await redis.del('q:wait', ...keys, ...storageKeys);
 });
 
 afterEach(() => {
@@ -81,34 +83,51 @@ describe('matching', () => {
   });
 
   it('leave notifies the partner', async () => {
-    const a = await connect();
-    const b = await connect();
-    let w = waitFor(a, 'waiting');
-    a.emit('find_partner');
-    await w;
-    const found = Promise.all([waitFor(a, 'partner_found'), waitFor(b, 'partner_found')]);
-    b.emit('find_partner');
-    await found;
+    const { a, b } = await pair();
 
     const left = waitFor(a, 'partner_left');
     b.emit('leave');
     await left;
   });
 
-  it('abrupt disconnect notifies the partner', async () => {
-    const a = await connect();
-    const b = await connect();
-    let w = waitFor(a, 'waiting');
-    a.emit('find_partner');
-    await w;
-    const found = Promise.all([waitFor(a, 'partner_found'), waitFor(b, 'partner_found')]);
-    b.emit('find_partner');
-    await found;
-
-    const left = waitFor(b, 'partner_left');
+  it('reattaches after an abrupt disconnect without losing the active pair', async () => {
+    const { a, b, roomId, sideA, ticketA } = await pair();
+    await bothKeys(a, b);
+    const disconnected = waitFor(b, 'partner_disconnected');
+    const noLeft = noEvent(b, 'partner_left');
     a.disconnect();
-    await left;
+    expect((await disconnected).roomId).toBe(roomId);
+    await noLeft;
+
+    const reconnected = new Promise<void>((resolve) => a.once('connect', () => resolve()));
+    a.connect();
+    await reconnected;
+    const partnerReturned = waitFor(b, 'partner_reconnected');
+    const attached = waitFor(a, 'pair_attached');
+    a.emit('pair_attach', { roomId, side: sideA, ticket: ticketA });
+    await Promise.all([attached, partnerReturned]);
+
+    const message = waitFor(b, 'message');
+    a.emit('message', vp(0, 40));
+    expect((await message).n).toBe(0);
   });
+
+  it('ends a pair when its disconnected partner does not return', async () => {
+    const { a, b, roomId } = await pair();
+    await bothKeys(a, b);
+
+    const disconnected = waitFor(b, 'partner_disconnected');
+    a.disconnect();
+    expect((await disconnected).roomId).toBe(roomId);
+
+    const ended = waitFor(b, 'partner_left', 20_000);
+    expect((await ended).reason).toBe('disconnect-timeout');
+    expect(await redis.exists(storageKeys.pair(roomId))).toBe(0);
+    expect(await redis.exists(storageKeys.messageCount(roomId))).toBe(0);
+    expect(
+      await app.get(MatchingGateway).server.in(`r:${roomId}`).fetchSockets(),
+    ).toHaveLength(0);
+  }, 25_000);
 
   it('never matches with a disconnected (ghost) user', async () => {
     const a = await connect();
@@ -133,8 +152,21 @@ async function pair() {
   await w;
   const found = Promise.all([waitFor(a, 'partner_found'), waitFor(b, 'partner_found')]);
   b.emit('find_partner');
-  await found;
-  return { a, b };
+  const [pa, pb] = await found;
+  const attached = Promise.all([
+    waitFor(a, 'pair_attached'),
+    waitFor(b, 'pair_attached'),
+  ]);
+  a.emit('pair_attach', pa);
+  b.emit('pair_attach', pb);
+  await attached;
+  return {
+    a,
+    b,
+    roomId: pa.roomId,
+    sideA: pa.side,
+    ticketA: pa.ticket,
+  };
 }
 
 const pub = () => Buffer.concat([Buffer.from([4]), randomBytes(64)]);
@@ -146,6 +178,24 @@ async function withKey(a: Socket, b: Socket) {
 }
 
 describe('chat relay', () => {
+  it('requires a valid side ticket before attaching to a pair room', async () => {
+    const a = await connect();
+    const b = await connect();
+    const waiting = waitFor(a, 'waiting');
+    a.emit('find_partner');
+    await waiting;
+    const found = Promise.all([
+      waitFor(a, 'partner_found'),
+      waitFor(b, 'partner_found'),
+    ]);
+    b.emit('find_partner');
+    const [pa] = await found;
+
+    const invalid = waitFor(a, 'pair_invalid');
+    a.emit('pair_attach', { ...pa, ticket: 'invalid-ticket' });
+    expect((await invalid).roomId).toBe(pa.roomId);
+  });
+
   it('relays the public key to the partner only', async () => {
     const { a, b } = await pair();
     const key = pub();
@@ -269,6 +319,182 @@ describe('voice consent and relay', () => {
     await Promise.all([noEcho, duplicate]);
   });
 
+  describe('keep-in-touch flow', () => {
+    it('allows mutual contact consent and proof exchange while the chat stays open', async () => {
+      const { a, b, roomId } = await pair();
+      await bothKeys(a, b);
+
+      for (let n = 0; n < KEEP_MIN_MESSAGES; n++) {
+        const sender = n % 2 === 0 ? a : b;
+        const recipient = n % 2 === 0 ? b : a;
+        const received = waitFor(recipient, 'message');
+        sender.emit('message', vp(n, 40));
+        await received;
+      }
+
+      const requested = waitFor(b, 'keep_requested');
+      a.emit('keep_request', { roomId });
+      expect((await requested).roomId).toBe(roomId);
+
+      const confirmed = Promise.all([
+        waitFor(a, 'keep_confirmed'),
+        waitFor(b, 'keep_confirmed'),
+      ]);
+      b.emit('keep_respond', { roomId, accept: true });
+      await confirmed;
+      expect(await redis.get(storageKeys.keep(roomId))).toBe('open');
+
+      const activeMembers = await app
+        .get(MatchingGateway)
+        .server.in(`r:${roomId}`)
+        .fetchSockets();
+      expect(activeMembers).toHaveLength(2);
+      expect(activeMembers.every((member) => member.rooms.has(`r:${roomId}`))).toBe(true);
+
+      const proof = vp(10, 80);
+      const receivedProof = waitFor(b, 'contact_proof');
+      a.emit('contact_proof', { roomId, ...proof });
+      const relayed = await receivedProof;
+      expect(relayed.roomId).toBe(roomId);
+      expect(relayed.n).toBe(proof.n);
+
+      const noLeft = noEvent(a, 'partner_left');
+      await noLeft;
+    });
+
+    it('opens a fifteen-minute keep window after ten encrypted messages and relays proofs only after consent', async () => {
+      const { a, b, roomId } = await pair();
+      await bothKeys(a, b);
+
+      for (let n = 0; n < KEEP_MIN_MESSAGES; n++) {
+        const received = waitFor(b, 'message');
+        a.emit('message', vp(n, 40));
+        await received;
+      }
+
+      const left = waitFor(a, 'partner_left');
+      const eligible = Promise.all([
+        waitFor(a, 'keep_available'),
+        waitFor(b, 'keep_available'),
+      ]);
+      b.emit('leave');
+      await left;
+      const [keepA, keepB] = await eligible;
+      expect(keepA.roomId).toBe(roomId);
+      expect(keepB.deadlineAt).toBe(keepA.deadlineAt);
+
+      const requested = waitFor(b, 'keep_requested');
+      a.emit('keep_request', { roomId });
+      expect((await requested).roomId).toBe(roomId);
+
+      const confirmed = Promise.all([
+        waitFor(a, 'keep_confirmed'),
+        waitFor(b, 'keep_confirmed'),
+      ]);
+      b.emit('keep_respond', { roomId, accept: true });
+      await confirmed;
+      expect(await redis.get(storageKeys.keep(roomId))).toBe('open');
+      const keepMembers = await app
+        .get(MatchingGateway)
+        .server.in(`k:${roomId}`)
+        .fetchSockets();
+      expect(keepMembers).toHaveLength(2);
+
+      const proof = vp(10, 80);
+      const receivedProof = waitFor(b, 'contact_proof');
+      a.emit('contact_proof', { roomId, ...proof });
+      const relayed = await receivedProof;
+      expect(relayed.roomId).toBe(roomId);
+      expect(relayed.n).toBe(proof.n);
+
+      const anotherPair = await pair();
+      const noProof = noEvent(anotherPair.b, 'contact_proof');
+      a.emit('contact_proof', { roomId, ...vp(11, 80) });
+      await noProof;
+    });
+
+    describe('contact presence and invitations', () => {
+      const tag = (digit: string) => digit.repeat(32);
+
+      it('finds an online tag and starts an attached contact pair after acceptance', async () => {
+        const owner = await connect();
+        const inviter = await connect();
+        const ownerTag = tag('a');
+        const inviterTag = tag('b');
+
+        const presence = waitFor(inviter, 'presence');
+        owner.emit('presence_set', { announce: [ownerTag], watch: [] });
+        inviter.emit('presence_set', { announce: [inviterTag], watch: [ownerTag] });
+        expect((await presence).online).toContain(ownerTag);
+
+        const invite = waitFor(owner, 'contact_invited');
+        inviter.emit('contact_invite', { toTag: ownerTag, asTag: inviterTag });
+        const invitation = await invite;
+        const found = Promise.all([
+          waitFor(owner, 'partner_found'),
+          waitFor(inviter, 'partner_found'),
+        ]);
+        owner.emit('contact_respond', { inviteId: invitation.inviteId, accept: true });
+        const [ownerPair, inviterPair] = await found;
+        expect(ownerPair.via).toBe('contact');
+        expect(inviterPair.via).toBe('contact');
+
+        const attached = Promise.all([
+          waitFor(owner, 'pair_attached'),
+          waitFor(inviter, 'pair_attached'),
+        ]);
+        owner.emit('pair_attach', ownerPair);
+        inviter.emit('pair_attach', inviterPair);
+        await attached;
+      });
+
+      it('applies an atomic cooldown after a contact invite is declined', async () => {
+        const owner = await connect();
+        const inviter = await connect();
+        const ownerTag = tag('c');
+        const inviterTag = tag('d');
+
+        const presence = waitFor(inviter, 'presence');
+        owner.emit('presence_set', { announce: [ownerTag], watch: [] });
+        inviter.emit('presence_set', { announce: [inviterTag], watch: [ownerTag] });
+        await presence;
+
+        const invite = waitFor(owner, 'contact_invited');
+        inviter.emit('contact_invite', { toTag: ownerTag, asTag: inviterTag });
+        const invitation = await invite;
+        const declined = waitFor(inviter, 'contact_declined');
+        owner.emit('contact_respond', { inviteId: invitation.inviteId, accept: false });
+        await declined;
+
+        const unavailable = waitFor(inviter, 'contact_unavailable');
+        inviter.emit('contact_invite', { toTag: ownerTag, asTag: inviterTag });
+        expect((await unavailable).toTag).toBe(ownerTag);
+      });
+    });
+
+    it('does not open a keep window before ten encrypted messages', async () => {
+      const { a, b, roomId } = await pair();
+      await bothKeys(a, b);
+      for (let n = 0; n < KEEP_MIN_MESSAGES - 1; n++) {
+        const received = waitFor(b, 'message');
+        a.emit('message', vp(n, 40));
+        await received;
+      }
+      const requestUnavailable = waitFor(a, 'keep_unavailable');
+      const noRequest = noEvent(b, 'keep_requested');
+      a.emit('keep_request', { roomId });
+      await Promise.all([requestUnavailable, noRequest]);
+
+      const endedUnavailable = Promise.all([
+        waitFor(a, 'keep_unavailable'),
+        waitFor(b, 'keep_unavailable'),
+      ]);
+      b.emit('leave');
+      await endedUnavailable;
+      await noEvent(a, 'keep_available');
+    });
+  });
+
   it('accepts consent, relays only ciphertext fields, and never echoes', async () => {
     const { a, b } = await pair();
     await bothKeys(a, b);
@@ -388,7 +614,14 @@ describe('voice consent and relay', () => {
     await new Promise((resolve) => setTimeout(resolve, 1100));
     const found = Promise.all([waitFor(a, 'partner_found'), waitFor(c, 'partner_found')]);
     a.emit('find_partner');
-    await found;
+    const [pa, pc] = await found;
+    const attached = Promise.all([
+      waitFor(a, 'pair_attached'),
+      waitFor(c, 'pair_attached'),
+    ]);
+    a.emit('pair_attach', pa);
+    c.emit('pair_attach', pc);
+    await attached;
     await bothKeys(a, c);
     const noVoice = noEvent(c, 'voice');
     a.emit('voice', vp());
