@@ -10,6 +10,8 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@hugeicons/core-free-icons": "^4.5.0",
+    "@hugeicons/react": "^1.1.11",
     "@tayf/shared": "workspace:*",
     "dexie": "^4.4.7",
     "next": "^16.5.3",

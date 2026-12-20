@@ -1,6 +1,11 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import FoldSend from '@/components/FoldSend';
+import StatusMark, { type StatusMarkStatus } from '@/components/StatusMark';
+import VoicePill from '@/components/VoicePill';
+import VoiceMessagePlayer from '@/components/VoiceMessagePlayer';
 import { useChat } from '../../lib/chat/chat-store';
 import type { Status } from '../../lib/chat/chat-store';
 
@@ -21,7 +26,8 @@ export default function ChatTest() {
     messages,
     voiceState,
     recording,
-    recordingStartedAt,
+    voicePreparing,
+    voiceDraft,
     voiceCooldownUntil,
     findPartner,
     send,
@@ -30,20 +36,31 @@ export default function ChatTest() {
     requestVoice,
     respondVoice,
     startRecording,
-    stopAndSendVoice,
+    stopRecordingForPreview,
+    sendVoiceDraft,
+    discardVoiceDraft,
     cancelRecording,
   } = useChat();
   const [text, setText] = useState('');
   const [now, setNow] = useState(Date.now());
   const [skipConfirmUntil, setSkipConfirmUntil] = useState<number | null>(null);
+  const [sendError, setSendError] = useState(false);
+  const [voiceRequestOpen, setVoiceRequestOpen] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [sendingVoice, setSendingVoice] = useState(false);
   const messageScroller = useRef<HTMLElement | null>(null);
+  const voiceRequestDialog = useRef<HTMLDivElement | null>(null);
   const keepMessagesAtBottom = useRef(true);
   const isChatting = status === 'chatting';
   const busy = status === 'searching' || status === 'handshaking';
   const skipConfirming = skipConfirmUntil !== null && skipConfirmUntil > now;
-  const skipProgress = skipConfirming
-    ? Math.max(0, ((skipConfirmUntil - now) / SKIP_CONFIRM_MS) * 100)
-    : 0;
+  const statusMark: StatusMarkStatus = busy
+    ? 'running'
+    : isChatting
+      ? 'done'
+      : status === 'ended'
+        ? 'cancelled'
+        : 'pending';
   const requestSkip = useCallback(() => {
     if (skipConfirmUntil !== null && skipConfirmUntil > Date.now()) {
       setSkipConfirmUntil(null);
@@ -52,11 +69,77 @@ export default function ChatTest() {
       setSkipConfirmUntil(Date.now() + SKIP_CONFIRM_MS);
     }
   }, [skip, skipConfirmUntil]);
+  const sendMessage = useCallback(async () => {
+    const sent = await send(text);
+    if (sent) setText('');
+    setSendError(!sent);
+    return sent;
+  }, [send, text]);
+  const sendVoicePreview = async () => {
+    if (sendingVoice) return;
+    setSendingVoice(true);
+    setPreviewError(null);
+    try {
+      const sent = await sendVoiceDraft();
+      if (!sent) setPreviewError('تعذر الإرسال. يمكنك المحاولة مرة أخرى.');
+    } finally {
+      setSendingVoice(false);
+    }
+  };
+  const discardVoicePreview = () => {
+    discardVoiceDraft();
+  };
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 250);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    const dialog = voiceRequestDialog.current;
+    if (!voiceRequestOpen || !dialog) return;
+    const previousFocus =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const page = document.querySelector<HTMLElement>('.chat-screen');
+    page?.setAttribute('inert', '');
+    const getFocusable = () =>
+      Array.from(
+        dialog.querySelectorAll<HTMLElement>(
+          'button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+    getFocusable()[0]?.focus();
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setVoiceRequestOpen(false);
+        return;
+      }
+      if (event.key !== 'Tab') return;
+
+      const focusable = getFocusable();
+      const first = focusable[0];
+      const last = focusable.at(-1);
+      if (!first || !last) {
+        event.preventDefault();
+        dialog.focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      page?.removeAttribute('inert');
+      if (previousFocus?.isConnected) previousFocus.focus();
+    };
+  }, [voiceRequestOpen]);
 
   useEffect(() => {
     if (skipConfirmUntil === null) return;
@@ -70,6 +153,7 @@ export default function ChatTest() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.repeat) return;
+      if (voiceRequestOpen) return;
       if (status === 'chatting') {
         event.preventDefault();
         requestSkip();
@@ -80,11 +164,23 @@ export default function ChatTest() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [findPartner, requestSkip, status]);
+  }, [findPartner, requestSkip, status, voiceRequestOpen]);
 
   useEffect(() => {
     if (!isChatting) setSkipConfirmUntil(null);
   }, [isChatting]);
+
+  useEffect(() => {
+    if (!isChatting) setVoiceRequestOpen(false);
+  }, [isChatting]);
+
+  useEffect(() => {
+    setPreviewError(null);
+  }, [voiceDraft?.previewUrl]);
+
+  useEffect(() => {
+    if (text) setSendError(false);
+  }, [text]);
 
   useEffect(() => {
     keepMessagesAtBottom.current = true;
@@ -93,7 +189,11 @@ export default function ChatTest() {
   useEffect(() => {
     const scroller = messageScroller.current;
     if (scroller && keepMessagesAtBottom.current) {
-      scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' });
+      const behavior = window.matchMedia('(prefers-reduced-motion: reduce)')
+        .matches
+        ? 'auto'
+        : 'smooth';
+      scroller.scrollTo({ top: scroller.scrollHeight, behavior });
     }
   }, [messages.length]);
 
@@ -103,71 +203,63 @@ export default function ChatTest() {
       : isChatting
         ? 'أنت الآن تتحدث مع شخص غريب، قل مرحبًا!'
         : 'دردشة عشوائية، لحظات وتبدأ حكاية جديدة';
+  const skipControl = (
+    <button
+      type="button"
+      onClick={requestSkip}
+      aria-label={skipConfirming ? 'تأكيد تخطي المحادثة' : 'تخطي المحادثة'}
+      aria-pressed={skipConfirming}
+      className={`chat-skip-button${skipConfirming ? ' is-confirming' : ''}`}
+    >
+      <span dir="auto">{skipConfirming ? 'متأكد؟' : 'تخطي'}</span>
+      <kbd>Esc</kbd>
+      <span aria-hidden="true" className="chat-skip-progress" />
+    </button>
+  );
 
   return (
-    <main
-      className="flex h-[100dvh] min-h-0 flex-col overflow-hidden bg-[#19140f] text-[#eee6dc]"
-      dir="rtl"
-    >
-      <header className="shrink-0 border-b border-[#342b22]">
-        <div
-          className="mx-auto flex h-[60px] max-w-[820px] items-center justify-between px-4 sm:px-6"
-          dir="ltr"
-        >
-          <div className="flex min-w-0 items-center gap-3">
-            <a href="/" aria-label="طيف - الصفحة الرئيسية" className="flex items-center gap-2">
-              <span className="flex size-8 items-center justify-center rounded-[10px] bg-[#f3c74f] text-sm font-black text-[#291f13]">
-                ط
-              </span>
-              <span className="font-semibold tracking-tight text-[#f1e7dc]">طيف</span>
-            </a>
-            <span className="h-4 w-px bg-[#493d31]" />
-            <span
-              className="inline-flex items-center gap-2 text-sm text-[#d0c0ad]"
+    <main className="chat-screen" dir="rtl">
+      <header className="chat-topbar">
+        <div className="chat-topbar-inner">
+          <a href="/" aria-label="طيف - الصفحة الرئيسية" className="chat-brand">
+            <span className="chat-brand-mark" aria-hidden="true">
+              ط
+            </span>
+            <span>طيف</span>
+          </a>
+
+          <div className="chat-topbar-actions">
+            <div
+              className="chat-status"
               aria-live="polite"
               data-status={status}
               data-testid="chat-status"
             >
-              <span
-                className={`size-2 rounded-full ${
-                  isChatting
-                    ? 'bg-emerald-400'
-                    : busy
-                      ? 'animate-pulse bg-amber-300'
-                      : 'bg-[#847463]'
-                }`}
-              />
-              {statusLabels[status]}
-              {isChatting && (
-                <svg
-                  aria-label="الاتصال مشفر"
-                  role="img"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  className="size-4 text-emerald-400"
-                >
-                  <rect x="5" y="10" width="14" height="11" rx="2" stroke="currentColor" strokeWidth="1.7" />
-                  <path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" strokeWidth="1.7" />
-                </svg>
-              )}
-            </span>
-          </div>
+              <span className="chat-status-mark" aria-hidden="true">
+                <StatusMark status={statusMark} />
+              </span>
+              <span>{statusLabels[status]}</span>
+            </div>
 
-          {isChatting && (
-            <div className="flex items-center gap-1">
+            {isChatting && (
               <button
                 type="button"
                 onClick={leave}
                 aria-label="إنهاء المحادثة"
                 title="إنهاء المحادثة"
-                className="rounded-lg p-2 text-[#b8a895] transition hover:bg-[#2b231c] hover:text-rose-300 focus-visible:outline-2 focus-visible:outline-[#f3c74f]"
+                className="chat-icon-button"
               >
-                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="size-5">
-                  <path d="M6 6l12 12M18 6 6 18" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
+                  <path
+                    d="M6 6l12 12M18 6 6 18"
+                    stroke="currentColor"
+                    strokeWidth="1.7"
+                    strokeLinecap="round"
+                  />
                 </svg>
               </button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </header>
 
@@ -176,38 +268,72 @@ export default function ChatTest() {
         onScroll={(event) => {
           const element = event.currentTarget;
           keepMessagesAtBottom.current =
-            element.scrollHeight - element.scrollTop - element.clientHeight < 100;
+            element.scrollHeight - element.scrollTop - element.clientHeight <
+            100;
         }}
-        className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain px-3 [-webkit-overflow-scrolling:touch] sm:px-6"
+        className="chat-feed"
       >
-        <div className="mx-auto flex min-h-full w-full max-w-[820px] flex-col">
-          <section className="shrink-0 px-2 pb-5 pt-4 text-center sm:px-4 sm:pb-6 sm:pt-6">
-            <h1 className="text-sm font-semibold text-[#f0e7dc] sm:text-base">{headline}</h1>
-            <p className="mt-1 text-xs text-[#b8a895] sm:text-sm">
-              كن لطيفًا، وحافظ على خصوصيتك.
-            </p>
-            <p className="mt-1 inline-flex items-center gap-1.5 text-xs text-[#b8a895]">
-              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="size-3.5">
-                <rect x="5" y="10" width="14" height="11" rx="2" stroke="currentColor" strokeWidth="1.7" />
-                <path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" strokeWidth="1.7" />
+        <div
+          className={`chat-feed-inner${messages.length === 0 ? ' is-empty' : ''}`}
+        >
+          <section
+            className={`chat-intro${messages.length === 0 ? ' is-empty' : ''}`}
+          >
+            {messages.length === 0 && (
+              <svg
+                aria-hidden="true"
+                className="chat-empty-mark"
+                viewBox="0 0 64 64"
+                fill="none"
+              >
+                <path
+                  d="M12 14.5h25a10 10 0 0 1 10 10v12a10 10 0 0 1-10 10H25l-9 6v-6a10 10 0 0 1-8-10v-12a10 10 0 0 1 4-8Z"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                />
+                <path
+                  d="M25 25h13M25 33h8"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                />
               </svg>
-              المحادثة مشفرة، ولا تُحفظ الرسائل على خوادمنا.
+            )}
+            <h1 className="chat-headline">{headline}</h1>
+            <p className="chat-kindness">كن لطيفًا، وحافظ على خصوصيتك.</p>
+            <p className="chat-privacy">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
+                <rect
+                  x="5"
+                  y="10"
+                  width="14"
+                  height="11"
+                  rx="2"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                />
+                <path
+                  d="M8 10V7a4 4 0 0 1 8 0v3"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                />
+              </svg>
+              <span>المحادثة مشفرة، ولا تُحفظ الرسائل على خوادمنا.</span>
             </p>
             {status === 'ended' && (
-              <p className="mt-1 text-xs text-[#b8a895]">انتقل الطرف الآخر إلى محادثة جديدة.</p>
+              <p className="chat-ended">انتقل الطرف الآخر إلى محادثة جديدة.</p>
             )}
-            {fingerprint && (
-              <details className="mx-auto mt-2 w-fit text-xs text-[#a99a88]">
-                <summary className="cursor-pointer">بصمة التشفير</summary>
-                <code className="mt-1 block font-mono" dir="ltr">
-                  {fingerprint}
-                </code>
+            {/* {fingerprint && (
+              <details className="chat-fingerprint">
+                <summary>بصمة التشفير</summary>
+                <code dir="ltr">{fingerprint}</code>
               </details>
-            )}
+            )} */}
           </section>
+
           {messages.length > 0 && (
             <ul
-              className="flex flex-col gap-3 pb-5 sm:gap-4 sm:pb-6"
+              className="chat-messages"
               aria-label="رسائل المحادثة"
               aria-live="polite"
               dir="ltr"
@@ -215,40 +341,35 @@ export default function ChatTest() {
               {messages.map((message) => (
                 <li
                   key={message.id}
-                  className={`flex ${
+                  className={`chat-message-row ${
                     message.kind === 'system'
-                      ? 'justify-center'
+                      ? 'is-system'
                       : message.from === 'me'
-                        ? 'justify-end'
-                        : 'justify-start'
+                        ? 'is-mine'
+                        : 'is-peer'
                   }`}
                 >
                   {message.kind === 'system' ? (
-                    <p className="max-w-[90%] rounded-full border border-[#3b3025] bg-[#241d16] px-4 py-2 text-center text-xs text-[#c5b5a2]" dir="rtl">
+                    <p className="chat-system-message" dir="rtl">
                       {message.text}
                     </p>
                   ) : (
                     <article
-                      className={`max-w-[85%] rounded-2xl px-4 py-3 sm:max-w-[70%] ${
-                        message.from === 'me'
-                          ? 'rounded-br-md bg-[#edc0d8] text-[#24171f]'
-                          : 'rounded-bl-md border border-[#3a3027] bg-[#241d17] text-[#eee6dc]'
-                      }`}
+                      className={`chat-message ${
+                        message.from === 'me' ? 'is-mine' : 'is-peer'
+                      }${message.kind === 'voice' ? ' is-voice' : ''}`}
                       dir="rtl"
                     >
                       {message.kind === 'text' ? (
-                        <p className="whitespace-pre-wrap break-words text-sm leading-6">
-                          {message.text}
-                        </p>
+                        <p>{message.text}</p>
                       ) : (
-                        <audio
-                          className="w-72 max-w-full"
-                          controls
-                          preload="metadata"
-                          src={message.url}
-                          aria-label={`رسالة صوتية من ${message.from === 'me' ? 'أنا' : 'الطرف الآخر'}`}
-                          dir="ltr"
-                        />
+                        <div className="chat-voice-message">
+                          <VoiceMessagePlayer
+                            src={message.url}
+                            durationMs={message.durationMs}
+                            label={`رسالة صوتية من ${message.from === 'me' ? 'أنا' : 'الطرف الآخر'}`}
+                          />
+                        </div>
                       )}
                     </article>
                   )}
@@ -256,186 +377,353 @@ export default function ChatTest() {
               ))}
             </ul>
           )}
-          {messages.length === 0 && <div className="flex-1" />}
         </div>
       </section>
 
-      <footer className="shrink-0 border-t border-[#342b22]">
-        {isChatting && (
-          <section
-            className="mx-auto flex min-h-12 max-w-[820px] flex-wrap items-center justify-center gap-2 px-4 py-2 sm:justify-start sm:px-6"
-            aria-label="الرسائل الصوتية"
-            aria-live="polite"
-          >
-            {voiceState === 'locked' && (
-              <>
-                <span className="text-xs text-[#b8a895]">الرسائل الصوتية مقفلة</span>
-                <button
-                  type="button"
-                  onClick={requestVoice}
-                  className="rounded-full border border-[#534331] px-3 py-1.5 text-xs font-medium text-[#ead9c4] transition hover:border-[#f3c74f] focus-visible:outline-2 focus-visible:outline-[#f3c74f]"
-                >
-                  طلب تفعيل الصوت
-                </button>
-              </>
-            )}
-            {voiceState === 'requesting' && (
-              <p className="text-xs text-[#d0c0ad]">في انتظار موافقة الطرف الآخر...</p>
-            )}
-            {voiceState === 'incoming' && (
-              <>
-                <p className="text-xs text-[#d0c0ad]">الطرف الآخر يريد تفعيل الرسائل الصوتية</p>
-                <button
-                  type="button"
-                  onClick={() => respondVoice(true)}
-                  className="rounded-full bg-[#f3c74f] px-3 py-1.5 text-xs font-semibold text-[#271f13]"
-                >
-                  قبول
-                </button>
-                <button
-                  type="button"
-                  onClick={() => respondVoice(false)}
-                  className="rounded-full border border-[#534331] px-3 py-1.5 text-xs text-[#ead9c4]"
-                >
-                  رفض
-                </button>
-              </>
-            )}
-            {voiceState === 'declined' && (
-              <p className="text-xs text-[#c5b5a2]">
-                تم رفض الطلب. لا يمكنك طلب تفعيل الصوت مرة أخرى في هذه المحادثة.
-              </p>
-            )}
-            {voiceState === 'open' && (
-              <>
-                {recording ? (
-                  <>
-                    <p className="min-w-28 text-xs text-rose-200" aria-live="off">
-                      {recordingStartedAt === null
-                        ? 'جارٍ تشغيل الميكروفون...'
-                        : `جارٍ التسجيل: ${Math.floor((now - recordingStartedAt) / 1000)} ث`}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => void stopAndSendVoice()}
-                      disabled={recordingStartedAt === null}
-                      className="rounded-full bg-[#f3c74f] px-3 py-1.5 text-xs font-semibold text-[#271f13] disabled:opacity-50"
-                    >
-                      إيقاف وإرسال
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void cancelRecording()}
-                      className="rounded-full border border-[#534331] px-3 py-1.5 text-xs text-[#ead9c4]"
-                    >
-                      إلغاء
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void startRecording()}
-                      disabled={now < voiceCooldownUntil}
-                      className="rounded-full border border-[#534331] px-3 py-1.5 text-xs font-medium text-[#ead9c4] transition hover:border-[#f3c74f] disabled:opacity-50"
-                    >
-                      تسجيل رسالة صوتية
-                    </button>
-                    {now < voiceCooldownUntil && (
-                      <span className="text-xs text-[#a99a88]">
-                        بعد {Math.ceil((voiceCooldownUntil - now) / 1000)} ث
-                      </span>
-                    )}
-                  </>
-                )}
-              </>
-            )}
-          </section>
-        )}
-
-        <div className="mx-auto max-w-[820px] px-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] pt-2 sm:px-6 sm:pb-4">
-          {isChatting ? (
-            <form
-              className="flex items-center gap-2 sm:gap-3"
-              onSubmit={async (event) => {
-                event.preventDefault();
-                if (await send(text)) setText('');
-              }}
-              dir="ltr"
+      <footer className="chat-footer">
+        {isChatting &&
+          (voiceState === 'requesting' ||
+            voiceState === 'incoming' ||
+            voiceState === 'declined' ||
+            (voiceState === 'open' && now < voiceCooldownUntil)) && (
+            <section
+              className="chat-voice-tools"
+              aria-label="الرسائل الصوتية"
+              aria-live="polite"
             >
-              <button
-                type="button"
-                onClick={requestSkip}
-                aria-label={skipConfirming ? 'تأكيد تخطي المحادثة' : 'تخطي المحادثة'}
-                className={`relative isolate flex h-12 shrink-0 items-center gap-2 overflow-hidden rounded-xl border px-4 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#f3c74f] ${
-                  skipConfirming
-                    ? 'border-[#f36c6e] bg-[#f36c6e] text-[#281718]'
-                    : 'border-[#40352a] bg-[#241d17] text-[#e4d7c8] hover:bg-[#30271e]'
-                }`}
-              >
-                <span className="relative z-10">{skipConfirming ? 'Sure?' : 'Skip'}</span>
-                <kbd className="relative z-10 rounded border border-current/20 px-1.5 py-0.5 text-[11px] font-normal opacity-80">
-                  Esc
-                </kbd>
-                {skipConfirming && (
-                  <span
-                    aria-hidden="true"
-                    className="absolute inset-y-0 left-0 -z-0 bg-[#c64e53]/70 transition-[width] duration-200"
-                    style={{ width: `${skipProgress}%` }}
-                  />
+              {voiceState === 'requesting' && (
+                <p>في انتظار موافقة الطرف الآخر…</p>
+              )}
+              {voiceState === 'incoming' && (
+                <>
+                  <p>الطرف الآخر يريد تفعيل الرسائل الصوتية</p>
+                  <button
+                    type="button"
+                    onClick={() => respondVoice(true)}
+                    className="chat-control-primary"
+                  >
+                    قبول
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => respondVoice(false)}
+                    className="chat-control-secondary"
+                  >
+                    رفض
+                  </button>
+                </>
+              )}
+              {voiceState === 'declined' && (
+                <p>
+                  تم رفض الطلب. لا يمكنك طلب تفعيل الصوت مرة أخرى في هذه المحادثة.
+                </p>
+              )}
+              {voiceState === 'open' && now < voiceCooldownUntil && (
+                <span>
+                  يمكنك التسجيل بعد {Math.ceil((voiceCooldownUntil - now) / 1000)} ث
+                </span>
+              )}
+            </section>
+          )}
+
+        <div className="chat-compose-shell">
+          {isChatting ? (
+            voiceDraft ? (
+              <>
+                <div className="chat-compose-form">
+                  {skipControl}
+                  <div
+                    className="chat-voice-draft"
+                    dir="ltr"
+                    role="group"
+                    aria-label="معاينة الرسالة الصوتية"
+                  >
+                    <button
+                      type="button"
+                      className="chat-voice-preview-delete"
+                      onClick={discardVoicePreview}
+                      disabled={sendingVoice}
+                      aria-label="حذف التسجيل"
+                    >
+                      <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
+                        <path
+                          d="M4 7h16M10 11v6m4-6v6M6 7l1 14h10l1-14M9 7V4h6v3"
+                          stroke="currentColor"
+                          strokeWidth="1.7"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    </button>
+                    <VoiceMessagePlayer
+                      key={voiceDraft.previewUrl}
+                      src={voiceDraft.previewUrl}
+                      durationMs={voiceDraft.durationMs}
+                      label="معاينة الرسالة الصوتية"
+                      variant="draft"
+                      disabled={sendingVoice}
+                    />
+                    <button
+                      type="button"
+                      className="chat-voice-preview-send"
+                      onClick={() => void sendVoicePreview()}
+                      disabled={sendingVoice}
+                      aria-label="إرسال الرسالة الصوتية"
+                      aria-busy={sendingVoice}
+                    >
+                      {sendingVoice ? (
+                        <span className="chat-start-spinner" aria-hidden="true" />
+                      ) : (
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
+                          <path
+                            d="m3 3 18 9-18 9 3-9-3-9Z"
+                            stroke="currentColor"
+                            strokeWidth="1.7"
+                            strokeLinejoin="round"
+                          />
+                          <path
+                            d="M6 12h15"
+                            stroke="currentColor"
+                            strokeWidth="1.7"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      )}
+                    </button>
+                  </div>
+                </div>
+                {previewError && (
+                  <p className="chat-send-error" role="alert">
+                    {previewError}
+                  </p>
                 )}
-              </button>
-              <input
-                aria-label="اكتب رسالتك"
-                autoComplete="off"
-                className="min-w-0 flex-1 rounded-xl border border-[#766858] bg-[#241d17] px-4 py-3 text-sm text-[#f0e7dc] outline-none placeholder:text-[#a99a88] focus:border-[#eee0d0] focus:ring-1 focus:ring-[#eee0d0]"
-                value={text}
-                onChange={(event) => setText(event.target.value)}
-                placeholder="اكتب شيئًا..."
-                dir="auto"
-              />
-              <button
-                type="submit"
-                disabled={!text.trim()}
-                aria-label="إرسال الرسالة"
-                className="flex size-12 shrink-0 items-center justify-center rounded-xl bg-[#f3c74f] text-[#271f13] transition hover:bg-[#ffda66] disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-[#fff0c1]"
-              >
-                <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="size-5">
-                  <path d="m4 5 16 7-16 7 3-7-3-7Zm3 7h13" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </button>
-            </form>
+              </>
+            ) : voicePreparing ? (
+              <div className="chat-compose-form">
+                {skipControl}
+                <div className="chat-voice-preparing" role="status" aria-live="polite">
+                  <span className="chat-start-spinner" aria-hidden="true" />
+                  <span>جارٍ تجهيز معاينة الرسالة الصوتية…</span>
+                </div>
+              </div>
+            ) : (
+              <>
+                <form
+                  className="chat-compose-form"
+                  onSubmit={async (event) => {
+                    event.preventDefault();
+                    await sendMessage();
+                  }}
+                >
+                  {skipControl}
+                  <div
+                    className={`chat-input-bar${recording ? ' is-recording' : ''}`}
+                    dir="rtl"
+                  >
+                    {text.trim() ? (
+                      <FoldSend
+                        onSend={sendMessage}
+                        onSuccess={() => setSendError(false)}
+                        onError={() => setSendError(true)}
+                        label="إرسال الرسالة"
+                        pendingLabel="جارٍ الإرسال"
+                        successLabel="تم الإرسال"
+                        retryLabel="تعذر الإرسال، حاول مجددًا"
+                        className="chat-send-button"
+                      />
+                    ) : voiceState === 'open' ? (
+                      <VoicePill
+                        active={recording}
+                        disabled={now < voiceCooldownUntil || voicePreparing}
+                        ariaLabel="بدء تسجيل رسالة صوتية"
+                        reactive="simulated"
+                        showTime
+                        waveform
+                        slideToCancel
+                        cancelLabel="إلغاء"
+                        onStart={() => startRecording()}
+                        onStop={({ reason }) => {
+                          if (
+                            reason === 'cancel' ||
+                            reason === 'blur' ||
+                            reason === 'disabled' ||
+                            reason === 'mic-denied' ||
+                            reason === 'unmount'
+                          ) {
+                            void cancelRecording();
+                          } else {
+                            void stopRecordingForPreview();
+                          }
+                        }}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className="chat-voice-request-button"
+                        onClick={() => setVoiceRequestOpen(true)}
+                        disabled={voiceState !== 'locked'}
+                        aria-label={
+                          voiceState === 'locked'
+                            ? 'طلب تفعيل الرسائل الصوتية'
+                            : 'الرسائل الصوتية غير متاحة'
+                        }
+                        aria-haspopup="dialog"
+                        aria-busy={voiceState === 'requesting'}
+                      >
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
+                          <rect
+                            x="9"
+                            y="3"
+                            width="6"
+                            height="12"
+                            rx="3"
+                            stroke="currentColor"
+                            strokeWidth="1.7"
+                          />
+                          <path
+                            d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8"
+                            stroke="currentColor"
+                            strokeWidth="1.7"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                      </button>
+                    )}
+                    {recording && (
+                      <button
+                        type="button"
+                        className="chat-recording-cancel"
+                        onClick={() => void cancelRecording()}
+                        aria-label="إلغاء التسجيل"
+                        title="إلغاء التسجيل"
+                      >
+                        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
+                          <path
+                            d="m6 6 12 12M18 6 6 18"
+                            stroke="currentColor"
+                            strokeWidth="1.7"
+                            strokeLinecap="round"
+                          />
+                        </svg>
+                        <span>إلغاء</span>
+                      </button>
+                    )}
+                    <input
+                      aria-label="اكتب رسالتك"
+                      autoComplete="off"
+                      className="chat-input"
+                      disabled={recording || voicePreparing}
+                      value={text}
+                      onChange={(event) => setText(event.target.value)}
+                      placeholder="اكتب شيئًا…"
+                      dir="auto"
+                    />
+                  </div>
+                </form>
+                {sendError && (
+                  <p className="chat-send-error" role="alert">
+                    تعذر إرسال الرسالة. اضغط على زر الإرسال للمحاولة مجددًا.
+                  </p>
+                )}
+              </>
+            )
           ) : (
             <button
               type="button"
               onClick={findPartner}
               disabled={busy}
-              className="flex h-14 w-full items-center justify-center gap-3 rounded-xl bg-[#f3c74f] px-5 text-base font-semibold text-[#281f12] transition hover:bg-[#ffda66] disabled:cursor-wait disabled:opacity-70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#ffe8a6]"
+              aria-busy={busy}
+              className="chat-start-button"
             >
+              <span>
+                {busy
+                  ? status === 'searching'
+                    ? 'جاري البحث عن شخص…'
+                    : 'جارٍ تأمين المحادثة…'
+                  : status === 'ended'
+                    ? 'ابدأ محادثة جديدة'
+                    : 'ابدأ محادثة'}
+              </span>
               {busy ? (
-                <>
-                  <span className="size-4 animate-spin rounded-full border-2 border-[#66501e] border-t-transparent" />
-                  {status === 'searching' ? 'جاري البحث عن شخص...' : 'جارٍ تأمين المحادثة...'}
-                </>
-              ) : status === 'ended' ? (
-                <>
-                  ابدأ محادثة جديدة
-                  <kbd className="rounded border border-[#856824]/40 px-1.5 py-0.5 text-xs font-normal">
-                    Esc
-                  </kbd>
-                </>
+                <span className="chat-start-spinner" aria-hidden="true" />
               ) : (
-                <>
-                  ابدأ محادثة
-                  <kbd className="rounded border border-[#856824]/40 px-1.5 py-0.5 text-xs font-normal">
-                    Esc
-                  </kbd>
-                </>
+                <kbd>Esc</kbd>
               )}
             </button>
           )}
         </div>
       </footer>
+      {voiceRequestOpen &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="chat-voice-dialog-backdrop"
+            dir="rtl"
+            onClick={(event) => {
+              if (event.target === event.currentTarget) {
+                setVoiceRequestOpen(false);
+              }
+            }}
+          >
+            <section
+              ref={voiceRequestDialog}
+              className="chat-voice-dialog"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="chat-voice-dialog-title"
+              aria-describedby="chat-voice-dialog-description"
+              tabIndex={-1}
+            >
+              <div className="chat-voice-dialog-heading">
+                <span className="chat-voice-dialog-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none">
+                    <rect
+                      x="9"
+                      y="3"
+                      width="6"
+                      height="12"
+                      rx="3"
+                      stroke="currentColor"
+                      strokeWidth="1.7"
+                    />
+                    <path
+                      d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8"
+                      stroke="currentColor"
+                      strokeWidth="1.7"
+                      strokeLinecap="round"
+                    />
+                  </svg>
+                </span>
+                <div className="chat-voice-dialog-copy">
+                  <h2 id="chat-voice-dialog-title">تفعيل الرسائل الصوتية؟</h2>
+                  <p id="chat-voice-dialog-description">
+                    أرسل طلبًا للطرف الآخر. يبدأ التسجيل فقط بعد موافقتكما.
+                  </p>
+                </div>
+              </div>
+              <div className="chat-voice-dialog-actions">
+                <button
+                  type="button"
+                  className="chat-control-primary"
+                  onClick={() => {
+                    requestVoice();
+                    setVoiceRequestOpen(false);
+                  }}
+                >
+                  أرسل الطلب
+                </button>
+                <button
+                  type="button"
+                  className="chat-control-secondary"
+                  onClick={() => setVoiceRequestOpen(false)}
+                >
+                  ليس الآن
+                </button>
+              </div>
+            </section>
+          </div>,
+          document.body,
+        )}
     </main>
   );
 }

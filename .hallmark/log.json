@@ -1,0 +1,29 @@
+[
+ {
+  "date": "2026-12-20",
+  "mode": "redesign",
+  "depth": "full",
+  "scope": "app",
+  "theme": "Dusk",
+  "axes": "dark/grotesk-sans/cool",
+  "shape": "Full-height chat workspace",
+  "draw": "856d039f: Split Studio/Corridor swapped for a chat-native single-column app screen",
+  "hero": "Centered empty-chat state and conversation feed",
+  "nav": "Edge-aligned brand and connection status",
+  "footer": "Fixed composer with message and skip controls",
+  "imagery": "No images; the interface is the product",
+  "entry": "Start action while idle; composer after connection",
+  "fingerprint": "Dusk dark surface, Arabic RTL, periwinkle signal, and one chat column",
+  "sections": [
+   "Header/status",
+   "Conversation feed",
+   "Composer/footer"
+  ],
+  "signature": "Live chat thread and Esc-confirmed skip action",
+  "photos": [],
+  "waived": [
+   "Split Studio/Corridor direction swapped for a chat-native single-column app screen because marketing panels would complicate chat and mobile."
+  ],
+  "prompt": "Redesign the existing Arabic random chat screen; preserve Esc skip, keep chat simple, use React Bits, and support mobile."
+ }
+]

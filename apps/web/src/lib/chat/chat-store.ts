@@ -17,6 +17,7 @@ export type ChatMessage =
   | { id: string; kind: 'text'; from: 'me' | 'peer'; text: string }
   | { id: string; kind: 'voice'; from: 'me' | 'peer'; url: string; durationMs: number }
   | { id: string; kind: 'system'; from: 'system'; text: string };
+export type VoiceDraft = VoiceRecording & { previewUrl: string };
 
 type Session = {
   cryptoP: Promise<ChatCrypto>;
@@ -64,7 +65,8 @@ type ChatState = {
   messages: ChatMessage[];
   voiceState: VoiceState;
   recording: boolean;
-  recordingStartedAt: number | null;
+  voicePreparing: boolean;
+  voiceDraft: VoiceDraft | null;
   voiceCooldownUntil: number;
   findPartner: () => void;
   send: (text: string) => Promise<boolean>;
@@ -72,8 +74,10 @@ type ChatState = {
   skip: () => void;
   requestVoice: () => void;
   respondVoice: (accept: boolean) => void;
-  startRecording: () => Promise<void>;
-  stopAndSendVoice: () => Promise<void>;
+  startRecording: () => Promise<boolean>;
+  stopRecordingForPreview: () => Promise<void>;
+  sendVoiceDraft: () => Promise<boolean>;
+  discardVoiceDraft: () => void;
   cancelRecording: () => Promise<void>;
 };
 
@@ -81,6 +85,7 @@ export const useChat = create<ChatState>()((set, get) => {
   let socket: AppSocket | null = null;
   let session: Session | null = null;
   let recorder: VoiceRecorder | null = null;
+  const stagedRecorders = new WeakSet<VoiceRecorder>();
   let lastVoiceSent = 0;
   const voiceUrls = new Set<string>();
 
@@ -121,7 +126,8 @@ export const useChat = create<ChatState>()((set, get) => {
     set({
       voiceState: reduceVoiceState(get().voiceState, { type: 'chat_reset' }),
       recording: false,
-      recordingStartedAt: null,
+      voicePreparing: false,
+      voiceDraft: null,
       voiceCooldownUntil: 0,
     });
   };
@@ -152,34 +158,64 @@ export const useChat = create<ChatState>()((set, get) => {
       get().status !== 'chatting' ||
       get().voiceState !== 'open'
     ) {
-      return;
+      return false;
     }
-    if (!recording.audio.length) return;
+    if (!recording.audio.length) return false;
     if (Date.now() - lastVoiceSent < VOICE_COOLDOWN_MS) {
       addSystem('انتظر قليلًا قبل إرسال رسالة صوتية أخرى');
-      return;
+      return false;
     }
 
     const crypto = await current.cryptoP;
     const message = await crypto.encryptVoice(recording.audio, recording.mime);
-    if (current.closed || session !== current) return;
+    if (current.closed || session !== current) return false;
     socket.emit('voice', message);
     lastVoiceSent = Date.now();
     set({ voiceCooldownUntil: lastVoiceSent + VOICE_COOLDOWN_MS });
     addVoice('me', recording.audio, recording.mime, recording.durationMs);
+    return true;
   };
 
-  const finishRecording = async (
+  const stageRecording = async (
     active: VoiceRecorder,
     current: Session,
-    recording: VoiceRecording,
+    recordingPromise: Promise<VoiceRecording>,
   ) => {
+    if (stagedRecorders.has(active)) return;
+    stagedRecorders.add(active);
     if (recorder === active) recorder = null;
-    set({ recording: false, recordingStartedAt: null });
+    if (current.closed || session !== current) return;
+    set({
+      recording: false,
+      voicePreparing: true,
+    });
     try {
-      await transmitVoice(current, recording);
-    } catch {
-      if (!current.closed) addSystem('تعذر إرسال الرسالة الصوتية');
+      const recording = await recordingPromise;
+      if (current.closed || session !== current) return;
+      if (get().status !== 'chatting' || get().voiceState !== 'open') {
+        set({ voicePreparing: false });
+        return;
+      }
+      if (!recording.audio.length) {
+        set({ voicePreparing: false });
+        addSystem('لم يلتقط التسجيل صوتًا؛ حاول مرة أخرى');
+        return;
+      }
+      const previewUrl = URL.createObjectURL(
+        blobFromAudio(recording.audio, recording.mime),
+      );
+      voiceUrls.add(previewUrl);
+      set({
+        voicePreparing: false,
+        voiceDraft: { ...recording, previewUrl },
+      });
+    } catch (error) {
+      if (current.closed || session !== current) return;
+      set({
+        recording: false,
+        voicePreparing: false,
+      });
+      addSystem(recorderErrorText(error));
     }
   };
 
@@ -307,7 +343,8 @@ export const useChat = create<ChatState>()((set, get) => {
     messages: [],
     voiceState: 'locked',
     recording: false,
-    recordingStartedAt: null,
+    voicePreparing: false,
+    voiceDraft: null,
     voiceCooldownUntil: 0,
 
     findPartner: () => {
@@ -374,24 +411,21 @@ export const useChat = create<ChatState>()((set, get) => {
         !active ||
         get().status !== 'chatting' ||
         get().voiceState !== 'open' ||
+        get().recording ||
+        get().voicePreparing ||
+        get().voiceDraft !== null ||
         recorder ||
         Date.now() < get().voiceCooldownUntil
       ) {
-        return;
+        return false;
       }
 
       let nextRecorder!: VoiceRecorder;
       nextRecorder = new VoiceRecorder((recording) => {
-        void recording
-          .then((result) => finishRecording(nextRecorder, active, result))
-          .catch((error: unknown) => {
-            if (recorder === nextRecorder) recorder = null;
-            set({ recording: false, recordingStartedAt: null });
-            if (!active.closed) addSystem(recorderErrorText(error));
-          });
+        void stageRecording(nextRecorder, active, recording);
       });
       recorder = nextRecorder;
-      set({ recording: true, recordingStartedAt: null });
+      set({ recording: true });
       try {
         await nextRecorder.start();
         if (
@@ -401,36 +435,59 @@ export const useChat = create<ChatState>()((set, get) => {
           get().status !== 'chatting'
         ) {
           await nextRecorder.cancel();
-          if (recorder === nextRecorder) recorder = null;
-          set({ recording: false, recordingStartedAt: null });
-          return;
+          if (recorder === nextRecorder) {
+            recorder = null;
+            set({ recording: false });
+          }
+          return false;
         }
-        set({ recordingStartedAt: Date.now() });
+        return true;
       } catch (error) {
-        if (recorder === nextRecorder) recorder = null;
-        set({ recording: false, recordingStartedAt: null });
-        addSystem(recorderErrorText(error));
+        if (recorder === nextRecorder) {
+          recorder = null;
+          set({ recording: false });
+          if (!active.closed) addSystem(recorderErrorText(error));
+        }
+        return false;
       }
     },
 
-    stopAndSendVoice: async () => {
+    stopRecordingForPreview: async () => {
       const active = session;
       const currentRecorder = recorder;
       if (!active || !currentRecorder || !get().recording) return;
+      await stageRecording(currentRecorder, active, currentRecorder.stop());
+    },
+
+    sendVoiceDraft: async () => {
+      const active = session;
+      const draft = get().voiceDraft;
+      if (!active || !draft) return false;
       try {
-        const recording = await currentRecorder.stop();
-        await finishRecording(currentRecorder, active, recording);
-      } catch (error) {
-        if (recorder === currentRecorder) recorder = null;
-        set({ recording: false, recordingStartedAt: null });
-        if (!active.closed) addSystem(recorderErrorText(error));
+        const sent = await transmitVoice(active, draft);
+        if (!sent) return false;
+        URL.revokeObjectURL(draft.previewUrl);
+        voiceUrls.delete(draft.previewUrl);
+        if (get().voiceDraft === draft) set({ voiceDraft: null });
+        return true;
+      } catch {
+        if (!active.closed) addSystem('تعذر إرسال الرسالة الصوتية');
+        return false;
       }
+    },
+
+    discardVoiceDraft: () => {
+      const draft = get().voiceDraft;
+      if (!draft) return;
+      URL.revokeObjectURL(draft.previewUrl);
+      voiceUrls.delete(draft.previewUrl);
+      set({ voiceDraft: null });
     },
 
     cancelRecording: async () => {
       const currentRecorder = recorder;
       recorder = null;
-      set({ recording: false, recordingStartedAt: null });
+      set({ recording: false });
       if (currentRecorder) {
         try {
           await currentRecorder.cancel();
