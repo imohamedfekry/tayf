@@ -105,6 +105,34 @@ export class ChatGateway implements OnGatewayDisconnect {
     client.to(room).emit('message', message);
   }
 
+  @SubscribeMessage('typing')
+  async onTyping(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() body: unknown,
+  ): Promise<void> {
+    const room = roomOf(client);
+    if (!room || client.data.kxRoom !== room) return;
+    const payload = body as { isTyping?: boolean };
+    client.to(room).emit('typing', {
+      fromSocketId: client.id,
+      isTyping: !!payload.isTyping,
+    });
+  }
+
+  @SubscribeMessage('voice_recording')
+  async onVoiceRecording(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() body: unknown,
+  ): Promise<void> {
+    const room = roomOf(client);
+    if (!room || client.data.kxRoom !== room) return;
+    const payload = body as { recording?: boolean };
+    client.to(room).emit('voice_recording', {
+      fromSocketId: client.id,
+      recording: !!payload.recording,
+    });
+  }
+
   @SubscribeMessage('voice_request')
   async onVoiceRequest(@ConnectedSocket() client: Socket): Promise<void> {
     const room = roomOf(client);

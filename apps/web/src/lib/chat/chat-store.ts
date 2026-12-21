@@ -89,7 +89,7 @@ function startSession(pair: PairPayload): Session {
     resolve = res;
     reject = () => rej(new Error('closed'));
   });
-  ready.catch(() => {});
+  ready.catch(() => { });
   return {
     roomId: pair.roomId,
     pairSide: pair.side,
@@ -160,6 +160,10 @@ type ChatState = {
   respondKeep: (accept: boolean) => void;
   inviteContact: (contactId: string) => Promise<void>;
   respondContactInvite: (accept: boolean) => void;
+  typingFrom: string | null;
+  voiceRecordingFrom: string | null;
+  setTyping: (isTyping: boolean) => void;
+  setVoiceRecording: (recording: boolean) => void;
 };
 
 export const useChat = create<ChatState>()((set, get) => {
@@ -168,6 +172,7 @@ export const useChat = create<ChatState>()((set, get) => {
   let pendingPair: PairPayload | null = null;
   const keepSessions = new Map<string, Session>();
   const keepTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const settledKeepRooms = new Set<string>();
   let contactStore: ContactStore | null = null;
   let contactStorePromise: Promise<ContactStore> | null = null;
   let contacts: ContactRecord[] = [];
@@ -233,10 +238,11 @@ export const useChat = create<ChatState>()((set, get) => {
         crypto.discardContactSeed();
         crypto.destroy();
       })
-      .catch(() => {});
+      .catch(() => { });
   };
 
   const disposeKeepSession = (roomId: string) => {
+    settledKeepRooms.delete(roomId);
     const timer = keepTimers.get(roomId);
     if (timer !== undefined) clearTimeout(timer);
     keepTimers.delete(roomId);
@@ -251,7 +257,7 @@ export const useChat = create<ChatState>()((set, get) => {
         crypto.discardContactSeed();
         crypto.destroy();
       })
-      .catch(() => {});
+      .catch(() => { });
   };
 
   const getContactStore = async (): Promise<ContactStore> => {
@@ -416,11 +422,15 @@ export const useChat = create<ChatState>()((set, get) => {
       set({ contacts });
       presenceManager?.updateContacts(contacts);
       addSystem('تم حفظ جهة الاتصال على هذا الجهاز');
+      settledKeepRooms.add(roomId);
       if (!get().keepOffer || get().keepOffer?.roomId === roomId) {
-        set({ keepOffer: null, keepState: { kind: 'confirmed', deadlineAt: Date.now() } });
+        set({ keepOffer: null, keepState: { kind: 'hidden' } });
       }
     } catch {
       addSystem('تعذر حفظ جهة الاتصال على هذا الجهاز');
+      if (!get().keepOffer || get().keepOffer?.roomId === roomId) {
+        set({ keepOffer: null, keepState: { kind: 'hidden' } });
+      }
     }
   };
 
@@ -516,10 +526,10 @@ export const useChat = create<ChatState>()((set, get) => {
       if (get().status === 'reconnecting') {
         const pair = session && !session.closed
           ? {
-              roomId: session.roomId,
-              side: session.pairSide,
-              ticket: session.ticket,
-            }
+            roomId: session.roomId,
+            side: session.pairSide,
+            ticket: session.ticket,
+          }
           : pendingPair;
         if (pair) {
           pendingPair = pair;
@@ -567,7 +577,14 @@ export const useChat = create<ChatState>()((set, get) => {
           : pair;
       pendingContactId = null;
       pendingPair = withContact;
-      set({ status: 'handshaking', fingerprint: null });
+      set({
+        status: 'handshaking',
+        fingerprint: null,
+        // إخفاء تأكيد حفظ جهة الاتصال من محادثة سابقة عند بدء محادثة جديدة
+        ...(get().keepOffer === null && get().keepState.kind === 'confirmed'
+          ? { keepState: { kind: 'hidden' as const } }
+          : {}),
+      });
       current.emit('pair_attach', {
         roomId: withContact.roomId,
         side: withContact.side,
@@ -612,6 +629,8 @@ export const useChat = create<ChatState>()((set, get) => {
         if (!active.closed) {
           active.messageCount += 1;
           set({
+            // وصلت رسالة = توقف الطرف الآخر عن الكتابة بالفعل
+            typingFrom: null,
             keepState: reduceKeepState(
               get().keepState,
               { type: 'chat_progress', decryptedMessages: active.messageCount },
@@ -628,7 +647,16 @@ export const useChat = create<ChatState>()((set, get) => {
     current.on('keep_available', ({ roomId, deadlineAt }) => {
       const kept = keepSessionFor(roomId);
       if (!kept) return;
-      const nextState = reduceKeepState(
+      // جهة الاتصال محفوظة بالفعل لهذه المحادثة: لا نعرض عرض "البقاء على تواصل" مجددًا
+      if (settledKeepRooms.has(roomId) || kept.proofVerified) {
+        settledKeepRooms.delete(roomId);
+        disposeKeepSession(roomId);
+        if (!get().keepOffer && get().keepState.kind === 'confirmed') {
+          set({ keepState: { kind: 'hidden' } });
+        }
+        return;
+      }
+      const reduced = reduceKeepState(
         get().keepState,
         {
           type: 'chat_ended',
@@ -636,7 +664,12 @@ export const useChat = create<ChatState>()((set, get) => {
           decryptedMessages: kept.messageCount,
         },
       );
-      if (nextState.kind === 'hidden' || nextState.kind === 'expired') {
+      // السيرفر هو المرجع: لا يرسل keep_available إلا إذا كانت نافذة الـ15 دقيقة مفتوحة فعلًا
+      const nextState =
+        reduced.kind === 'hidden'
+          ? ({ kind: 'available', deadlineAt } as const)
+          : reduced;
+      if (nextState.kind === 'expired') {
         disposeKeepSession(roomId);
         set({ keepState: nextState, keepOffer: null });
         return;
@@ -699,13 +732,24 @@ export const useChat = create<ChatState>()((set, get) => {
           });
         } else {
           closeSession();
-          set({ keepOffer: null, keepState: { kind: 'hidden' } });
+          const offer = get().keepOffer;
+          if (!offer || offer.roomId === roomId) {
+            set({ keepOffer: null, keepState: { kind: 'hidden' } });
+          }
         }
         return;
       }
       disposeKeepSession(roomId);
       if (get().keepOffer?.roomId === roomId) {
         set({ keepOffer: null, keepState: { kind: 'expired' } });
+      } else if (
+        !get().keepOffer &&
+        (get().keepState.kind === 'available' ||
+          get().keepState.kind === 'requesting' ||
+          get().keepState.kind === 'incoming' ||
+          get().keepState.kind === 'confirmed')
+      ) {
+        set({ keepState: { kind: 'hidden' } });
       }
     });
 
@@ -733,6 +777,18 @@ export const useChat = create<ChatState>()((set, get) => {
     current.on('contact_unavailable', () => {
       pendingContactId = null;
       addSystem('جهة الاتصال غير متاحة الآن');
+    });
+
+    current.on('typing', ({ fromSocketId, isTyping }) => {
+      if (session?.roomId && !session.closed) {
+        set({ typingFrom: isTyping ? fromSocketId : null });
+      }
+    });
+
+    current.on('voice_recording', ({ fromSocketId, recording }) => {
+      if (session?.roomId && !session.closed) {
+        set({ voiceRecordingFrom: recording ? fromSocketId : null });
+      }
     });
 
     current.on('voice_requested', () => {
@@ -770,10 +826,21 @@ export const useChat = create<ChatState>()((set, get) => {
     });
 
     current.on('partner_disconnected', ({ roomId }) => {
-      if (session?.roomId !== roomId || get().status !== 'chatting') return;
+      if (!session || session.roomId !== roomId || get().status === 'ended') return;
+      // الريفريش بيضيّع المفاتيح من الذاكرة، فمحدش بيرجع لنفس الشات
+      closeSession();
       resetVoice();
-      addSystem('انقطع اتصال الطرف الآخر، ننتظر عودته…');
-      set({ status: 'reconnecting' });
+      socket?.emit('leave');
+      addSystem('الطرف التاني غادر الشات');
+      const offer = get().keepOffer;
+      const keepOtherOffer = offer !== null && offer.roomId !== roomId;
+      set({
+        status: 'ended',
+        fingerprint: null,
+        ...(keepOtherOffer
+          ? {}
+          : { keepOffer: null, keepState: { kind: 'hidden' as const } }),
+      });
     });
 
     current.on('partner_reconnected', ({ roomId }) => {
@@ -787,13 +854,18 @@ export const useChat = create<ChatState>()((set, get) => {
       resetVoice();
       if (!wasActive) return;
       if (payload?.reason === 'disconnect-timeout') {
+        const endedRoomId = session?.roomId;
         closeSession();
         addSystem('انتهت المحادثة لأن الطرف الآخر لم يعد متصلًا');
+        const offer = get().keepOffer;
+        const keepOtherOffer =
+          offer !== null && offer.roomId !== endedRoomId;
         set({
           status: 'ended',
           fingerprint: null,
-          keepOffer: null,
-          keepState: { kind: 'hidden' },
+          ...(keepOtherOffer
+            ? {}
+            : { keepOffer: null, keepState: { kind: 'hidden' as const } }),
         });
         return;
       }
@@ -813,7 +885,12 @@ export const useChat = create<ChatState>()((set, get) => {
       } else {
         closeSession();
         addSystem('انقطع الاتصال بالسيرفر');
-        set({ status: 'ended', fingerprint: null });
+        set({
+          status: 'ended',
+          fingerprint: null,
+          keepOffer: null,
+          keepState: { kind: 'hidden' },
+        });
       }
     });
 
@@ -827,7 +904,12 @@ export const useChat = create<ChatState>()((set, get) => {
       } else {
         closeSession();
         addSystem('تعذر الاتصال بالسيرفر');
-        set({ status: 'ended', fingerprint: null });
+        set({
+          status: 'ended',
+          fingerprint: null,
+          keepOffer: null,
+          keepState: { kind: 'hidden' },
+        });
       }
     });
 
@@ -849,6 +931,8 @@ export const useChat = create<ChatState>()((set, get) => {
     contacts: [],
     onlineContactIds: new Set<string>(),
     pendingContactInvite: null,
+    typingFrom: null,
+    voiceRecordingFrom: null,
 
     findPartner: () => {
       const status = get().status;
@@ -862,7 +946,20 @@ export const useChat = create<ChatState>()((set, get) => {
       const current = ensureSocket();
       closeSession();
       resetVoice();
-      set({ status: 'searching', fingerprint: null, messages: [] });
+      const activeOffer = get().keepOffer;
+      const keepInProgress =
+        get().keepState.kind === 'requesting' ||
+        get().keepState.kind === 'incoming' ||
+        get().keepState.kind === 'confirmed';
+      set({
+        status: 'searching',
+        fingerprint: null,
+        messages: [],
+        // لا توريث حالة "بقاء" من محادثة انتهت إلى محادثة جديدة
+        ...(activeOffer || keepInProgress
+          ? {}
+          : { keepState: { kind: 'hidden' as const } }),
+      });
       if (current.connected) {
         current.emit('find_partner');
       } else {
@@ -941,6 +1038,7 @@ export const useChat = create<ChatState>()((set, get) => {
       });
       recorder = nextRecorder;
       set({ recording: true });
+      get().setVoiceRecording(true);
       try {
         await nextRecorder.start();
         if (
@@ -971,6 +1069,7 @@ export const useChat = create<ChatState>()((set, get) => {
       const active = session;
       const currentRecorder = recorder;
       if (!active || !currentRecorder || !get().recording) return;
+      get().setVoiceRecording(false);
       await stageRecording(currentRecorder, active, currentRecorder.stop());
     },
 
@@ -997,12 +1096,14 @@ export const useChat = create<ChatState>()((set, get) => {
       URL.revokeObjectURL(draft.previewUrl);
       voiceUrls.delete(draft.previewUrl);
       set({ voiceDraft: null });
+      get().setVoiceRecording(false);
     },
 
     cancelRecording: async () => {
       const currentRecorder = recorder;
       recorder = null;
       set({ recording: false });
+      get().setVoiceRecording(false);
       if (currentRecorder) {
         try {
           await currentRecorder.cancel();
@@ -1080,6 +1181,18 @@ export const useChat = create<ChatState>()((set, get) => {
       socket.emit('contact_respond', { inviteId: invite.inviteId, accept });
       pendingContactId = accept ? invite.contactId ?? null : null;
       set({ pendingContactInvite: null });
+    },
+
+    setTyping: (isTyping) => {
+      const active = session;
+      if (!active || !socket || get().status !== 'chatting') return;
+      socket.emit('typing', { roomId: active.roomId, isTyping });
+    },
+
+    setVoiceRecording: (recording) => {
+      const active = session;
+      if (!active || !socket || get().status !== 'chatting') return;
+      socket.emit('voice_recording', { roomId: active.roomId, recording });
     },
   };
 });

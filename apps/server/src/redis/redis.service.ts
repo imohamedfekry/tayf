@@ -26,6 +26,7 @@ export class RedisService implements OnModuleDestroy {
         return client;
     }
 
+    
     async onModuleDestroy(): Promise<void> {
         try {
             await this.client.quit();

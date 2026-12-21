@@ -1,11 +1,12 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import FoldSend from '@/components/FoldSend';
 import StatusMark, { type StatusMarkStatus } from '@/components/StatusMark';
 import VoicePill from '@/components/VoicePill';
 import VoiceMessagePlayer from '@/components/VoiceMessagePlayer';
+import TypingIndicator from '@/components/TypingIndicator';
+import VoiceRecordingIndicator from '@/components/VoiceRecordingIndicator';
 import { useChat } from '../../lib/chat/chat-store';
 import type { Status } from '../../lib/chat/chat-store';
 
@@ -49,16 +50,21 @@ export default function ChatTest() {
     respondKeep,
     inviteContact,
     respondContactInvite,
+    setTyping,
+    setVoiceRecording,
+    typingFrom,
+    voiceRecordingFrom,
   } = useChat();
   const [text, setText] = useState('');
   const [now, setNow] = useState(Date.now());
   const [skipConfirmUntil, setSkipConfirmUntil] = useState<number | null>(null);
+  const [keepPromptDismissed, setKeepPromptDismissed] = useState(false);
   const [sendError, setSendError] = useState(false);
+  const typingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [voiceRequestOpen, setVoiceRequestOpen] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [sendingVoice, setSendingVoice] = useState(false);
   const messageScroller = useRef<HTMLElement | null>(null);
-  const voiceRequestDialog = useRef<HTMLDivElement | null>(null);
   const keepMessagesAtBottom = useRef(true);
   const isChatting = status === 'chatting';
   const busy =
@@ -66,9 +72,17 @@ export default function ChatTest() {
     status === 'handshaking' ||
     status === 'reconnecting';
   const skipConfirming = skipConfirmUntil !== null && skipConfirmUntil > now;
+  const keepPanelVisible =
+    keepState.kind === 'available' ||
+    keepState.kind === 'requesting' ||
+    keepState.kind === 'incoming' ||
+    keepState.kind === 'confirmed' ||
+    keepState.kind === 'declined';
+  const hasKeepPanel = keepOffer !== null || keepPanelVisible;
   const showKeepPanel =
-    keepOffer !== null ||
-    (isChatting && keepState.kind !== 'hidden' && keepState.kind !== 'expired');
+    hasKeepPanel &&
+    keepPanelVisible &&
+    !(keepState.kind === 'available' && keepPromptDismissed);
   const statusMark: StatusMarkStatus = busy
     ? 'running'
     : isChatting
@@ -84,12 +98,62 @@ export default function ChatTest() {
       setSkipConfirmUntil(Date.now() + SKIP_CONFIRM_MS);
     }
   }, [skip, skipConfirmUntil]);
+  const stopTyping = useCallback(() => {
+    if (typingTimerRef.current) {
+      clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = null;
+    }
+    setTyping(false);
+  }, [setTyping]);
+
+  // إيقاف مؤشر التايبينج إذا ترك المستخدم الصفحة وهو ما زال يكتب
+  useEffect(() => {
+    return () => {
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      setTyping(false);
+    };
+  }, [setTyping]);
+
   const sendMessage = useCallback(async () => {
     const sent = await send(text);
-    if (sent) setText('');
+    if (sent) {
+      setText('');
+      // أوقف مؤشر التايبينج فورًا حتى لا يبقى معلقًا بعد الإرسال
+      stopTyping();
+    }
     setSendError(!sent);
     return sent;
-  }, [send, text]);
+  }, [send, text, stopTyping]);
+
+  const handleTextChange = useCallback(
+    (event: React.ChangeEvent<HTMLTextAreaElement>) => {
+      const value = event.target.value;
+      setText(value);
+      // مسح النص بالكامل = لم يعد يكتب شيئًا
+      if (!value.trim()) {
+        stopTyping();
+        return;
+      }
+      setTyping(true);
+      if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+      typingTimerRef.current = setTimeout(() => {
+        typingTimerRef.current = null;
+        setTyping(false);
+      }, 3000);
+    },
+    [setTyping, stopTyping]
+  );
+
+  // Enter يرسل الرسالة، Shift+Enter ينزل سطر جديد
+  const handleInputKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+      if (event.key !== 'Enter' || event.shiftKey) return;
+      event.preventDefault();
+      void sendMessage();
+    },
+    [sendMessage]
+  );
+
   const sendVoicePreview = async () => {
     if (sendingVoice) return;
     setSendingVoice(true);
@@ -111,52 +175,6 @@ export default function ChatTest() {
   }, []);
 
   useEffect(() => {
-    const dialog = voiceRequestDialog.current;
-    if (!voiceRequestOpen || !dialog) return;
-    const previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const page = document.querySelector<HTMLElement>('.chat-screen');
-    page?.setAttribute('inert', '');
-    const getFocusable = () =>
-      Array.from(
-        dialog.querySelectorAll<HTMLElement>(
-          'button:not(:disabled), [href], input:not(:disabled), [tabindex]:not([tabindex="-1"])',
-        ),
-      );
-    getFocusable()[0]?.focus();
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        event.stopPropagation();
-        setVoiceRequestOpen(false);
-        return;
-      }
-      if (event.key !== 'Tab') return;
-
-      const focusable = getFocusable();
-      const first = focusable[0];
-      const last = focusable.at(-1);
-      if (!first || !last) {
-        event.preventDefault();
-        dialog.focus();
-      } else if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('keydown', onKeyDown);
-      page?.removeAttribute('inert');
-      if (previousFocus?.isConnected) previousFocus.focus();
-    };
-  }, [voiceRequestOpen]);
-
-  useEffect(() => {
     if (skipConfirmUntil === null) return;
     const timeout = window.setTimeout(
       () => setSkipConfirmUntil(null),
@@ -168,7 +186,11 @@ export default function ChatTest() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || event.repeat) return;
-      if (voiceRequestOpen) return;
+      if (voiceRequestOpen) {
+        event.preventDefault();
+        setVoiceRequestOpen(false);
+        return;
+      }
       if (status === 'chatting') {
         event.preventDefault();
         requestSkip();
@@ -184,6 +206,11 @@ export default function ChatTest() {
   useEffect(() => {
     if (!isChatting) setSkipConfirmUntil(null);
   }, [isChatting]);
+
+  useEffect(() => {
+    // الإخفاء مرتبط بعرض البقاء على تواصل الحالي، وليس بحالة المحادثة
+    setKeepPromptDismissed(false);
+  }, [keepOffer?.roomId]);
 
   useEffect(() => {
     if (!isChatting) setVoiceRequestOpen(false);
@@ -210,7 +237,7 @@ export default function ChatTest() {
         : 'smooth';
       scroller.scrollTo({ top: scroller.scrollHeight, behavior });
     }
-  }, [messages.length]);
+  }, [messages.length, showKeepPanel, keepState.kind]);
 
   const headline =
     status === 'ended'
@@ -230,6 +257,81 @@ export default function ChatTest() {
       <kbd>Esc</kbd>
       <span aria-hidden="true" className="chat-skip-progress" />
     </button>
+  );
+  const keepPanel = (
+    <section className="chat-keep-panel is-in-feed" aria-live="polite">
+      {keepState.kind === 'available' && (
+        <>
+          <div className="chat-keep-actions">
+            <button
+              type="button"
+              className="chat-control-primary"
+              onClick={requestKeep}
+            >
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="m8 11 3 3a2 2 0 0 0 2.8 0l3.7-3.7M3.5 8.5 7 5l4 1 2-1 4 1 4.5 4.5-5 5-2-2m-11-7L2 9l3 3 2-2m10-4 3-2 3 3-2 2"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              البقاء على تواصل
+            </button>
+            <button
+              type="button"
+              className="chat-keep-dismiss"
+              onClick={() => setKeepPromptDismissed(true)}
+              aria-label="إغلاق عرض البقاء على تواصل"
+              title="إغلاق"
+            >
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
+                <path
+                  d="m6 6 12 12M18 6 6 18"
+                  stroke="currentColor"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </button>
+          </div>
+          <p>
+            {keepOffer
+              ? `هل تحب أن تتحدثا مجددًا؟ ما زال بإمكانكما البقاء على تواصل لمدة ${Math.ceil(
+                  Math.max(0, keepOffer.deadlineAt - now) / 60_000,
+                )} دقيقة.`
+              : 'هل تحب أن تتحدثا مجددًا في يوم آخر؟'}
+          </p>
+        </>
+      )}
+      {keepState.kind === 'requesting' && <p>بانتظار موافقة الطرف الآخر…</p>}
+      {keepState.kind === 'incoming' && (
+        <>
+          <div className="chat-keep-actions">
+            <button
+              type="button"
+              className="chat-control-primary"
+              onClick={() => respondKeep(true)}
+            >
+              موافقة
+            </button>
+            <button
+              type="button"
+              className="chat-control-secondary"
+              onClick={() => respondKeep(false)}
+            >
+              ليس الآن
+            </button>
+          </div>
+          <p>الطرف الآخر يريد حفظ جهة الاتصال.</p>
+        </>
+      )}
+      {keepState.kind === 'declined' && <p>لم يوافق الطرف الآخر على دعوة جهة الاتصال.</p>}
+      {keepState.kind === 'confirmed' && (
+        <p>تمت الموافقة. جارٍ التحقق من جهة الاتصال وحفظها على هذا الجهاز…</p>
+      )}
+    </section>
   );
 
   return (
@@ -278,16 +380,17 @@ export default function ChatTest() {
         </div>
       </header>
 
-      <section
-        ref={messageScroller}
-        onScroll={(event) => {
-          const element = event.currentTarget;
-          keepMessagesAtBottom.current =
-            element.scrollHeight - element.scrollTop - element.clientHeight <
-            100;
-        }}
-        className="chat-feed"
-      >
+      <div className="chat-feed-shell">
+        <section
+          ref={messageScroller}
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            keepMessagesAtBottom.current =
+              element.scrollHeight - element.scrollTop - element.clientHeight <
+              100;
+          }}
+          className="chat-feed"
+        >
         <div
           className={`chat-feed-inner${messages.length === 0 ? ' is-empty' : ''}`}
         >
@@ -335,6 +438,7 @@ export default function ChatTest() {
               </svg>
               <span>المحادثة مشفرة، ولا تُحفظ الرسائل على خوادمنا.</span>
             </p>
+            {showKeepPanel && messages.length === 0 && keepPanel}
             {status === 'ended' && (
               <p className="chat-ended">انتقل الطرف الآخر إلى محادثة جديدة.</p>
             )}
@@ -392,77 +496,42 @@ export default function ChatTest() {
               ))}
             </ul>
           )}
+          {showKeepPanel && messages.length > 0 && keepPanel}
         </div>
-      </section>
+        </section>
+        {isChatting && (typingFrom || voiceRecordingFrom) && (
+          <div className="chat-activity">
+            {typingFrom && <TypingIndicator />}
+            {voiceRecordingFrom && <VoiceRecordingIndicator />}
+          </div>
+        )}
+      </div>
 
       <footer className="chat-footer">
-        {showKeepPanel && (
-          <section className="chat-keep-panel" aria-live="polite">
-            {keepState.kind === 'available' && (
-              <>
-                {keepOffer ? (
-                  <p>
-                    انتهت المحادثة. ما زال بإمكانكما حفظ جهة الاتصال لمدة{' '}
-                    {Math.ceil(Math.max(0, keepOffer.deadlineAt - now) / 60_000)} دقيقة.
-                  </p>
-                ) : (
-                  <p>يمكنك الآن إرسال دعوة لحفظ جهة الاتصال دون إنهاء المحادثة.</p>
-                )}
-                <button type="button" className="chat-control-primary" onClick={requestKeep}>
-                  {keepOffer ? 'البقاء على تواصل' : 'إرسال دعوة جهة اتصال'}
-                </button>
-              </>
-            )}
-            {keepState.kind === 'requesting' && <p>بانتظار موافقة الطرف الآخر…</p>}
-            {keepState.kind === 'incoming' && (
-              <>
-                <p>الطرف الآخر يريد حفظ جهة الاتصال.</p>
-                <button
-                  type="button"
-                  className="chat-control-primary"
-                  onClick={() => respondKeep(true)}
-                >
-                  موافقة
-                </button>
-                <button
-                  type="button"
-                  className="chat-control-secondary"
-                  onClick={() => respondKeep(false)}
-                >
-                  ليس الآن
-                </button>
-              </>
-            )}
-            {keepState.kind === 'declined' && <p>لم يوافق الطرف الآخر على دعوة جهة الاتصال.</p>}
-            {keepState.kind === 'confirmed' && (
-              <p>تمت الموافقة. جارٍ التحقق من جهة الاتصال وحفظها على هذا الجهاز…</p>
-            )}
-          </section>
-        )}
-
         {pendingContactInvite && (
           <section className="chat-keep-panel" aria-live="polite">
+            <div className="chat-keep-actions">
+              <button
+                type="button"
+                className="chat-control-primary"
+                onClick={() => respondContactInvite(true)}
+              >
+                قبول الدعوة
+              </button>
+              <button
+                type="button"
+                className="chat-control-secondary"
+                onClick={() => respondContactInvite(false)}
+              >
+                رفض
+              </button>
+            </div>
             <p>هناك دعوة محادثة جديدة.</p>
-            <button
-              type="button"
-              className="chat-control-primary"
-              onClick={() => respondContactInvite(true)}
-            >
-              قبول الدعوة
-            </button>
-            <button
-              type="button"
-              className="chat-control-secondary"
-              onClick={() => respondContactInvite(false)}
-            >
-              رفض
-            </button>
           </section>
         )}
 
         {isChatting &&
           (voiceState === 'requesting' ||
-            voiceState === 'incoming' ||
             voiceState === 'declined' ||
             (voiceState === 'open' && now < voiceCooldownUntil)) && (
             <section
@@ -472,25 +541,6 @@ export default function ChatTest() {
             >
               {voiceState === 'requesting' && (
                 <p>في انتظار موافقة الطرف الآخر…</p>
-              )}
-              {voiceState === 'incoming' && (
-                <>
-                  <p>الطرف الآخر يريد تفعيل الرسائل الصوتية</p>
-                  <button
-                    type="button"
-                    onClick={() => respondVoice(true)}
-                    className="chat-control-primary"
-                  >
-                    قبول
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => respondVoice(false)}
-                    className="chat-control-secondary"
-                  >
-                    رفض
-                  </button>
-                </>
               )}
               {voiceState === 'declined' && (
                 <p>
@@ -506,6 +556,64 @@ export default function ChatTest() {
           )}
 
         <div className="chat-compose-shell">
+          {isChatting && (voiceRequestOpen || voiceState === 'incoming') && (
+            <div
+              className="chat-voice-confirm"
+              role="group"
+              aria-label="تفعيل الرسائل الصوتية"
+              aria-live="polite"
+              dir="rtl"
+            >
+              {voiceState === 'incoming' ? (
+                <>
+                  <p className="chat-voice-confirm-text">
+                    الطرف الآخر يريد تفعيل الرسائل الصوتية. هل توافق؟
+                  </p>
+                  <div className="chat-voice-confirm-actions">
+                    <button
+                      type="button"
+                      className="chat-control-primary"
+                      onClick={() => respondVoice(true)}
+                    >
+                      قبول
+                    </button>
+                    <button
+                      type="button"
+                      className="chat-control-secondary"
+                      onClick={() => respondVoice(false)}
+                    >
+                      رفض
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="chat-voice-confirm-text">
+                    تفعيل الرسائل الصوتية؟ يبدأ التسجيل فقط بعد موافقتكما.
+                  </p>
+                  <div className="chat-voice-confirm-actions">
+                    <button
+                      type="button"
+                      className="chat-control-primary"
+                      onClick={() => {
+                        requestVoice();
+                        setVoiceRequestOpen(false);
+                      }}
+                    >
+                      أرسل الطلب
+                    </button>
+                    <button
+                      type="button"
+                      className="chat-control-secondary"
+                      onClick={() => setVoiceRequestOpen(false)}
+                    >
+                      ليس الآن
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
           {isChatting ? (
             voiceDraft ? (
               <>
@@ -646,7 +754,7 @@ export default function ChatTest() {
                             ? 'طلب تفعيل الرسائل الصوتية'
                             : 'الرسائل الصوتية غير متاحة'
                         }
-                        aria-haspopup="dialog"
+                        aria-expanded={voiceRequestOpen}
                         aria-busy={voiceState === 'requesting'}
                       >
                         <svg aria-hidden="true" viewBox="0 0 24 24" fill="none">
@@ -687,14 +795,16 @@ export default function ChatTest() {
                         <span>إلغاء</span>
                       </button>
                     )}
-                    <input
+                    <textarea
                       aria-label="اكتب رسالتك"
                       autoComplete="off"
                       className="chat-input"
                       disabled={recording || voicePreparing}
                       value={text}
-                      onChange={(event) => setText(event.target.value)}
+                      onChange={handleTextChange}
+                      onKeyDown={handleInputKeyDown}
                       placeholder="اكتب شيئًا…"
+                      rows={1}
                       dir="auto"
                     />
                   </div>
@@ -760,77 +870,6 @@ export default function ChatTest() {
           </details>
         )}
       </footer>
-      {voiceRequestOpen &&
-        typeof document !== 'undefined' &&
-        createPortal(
-          <div
-            className="chat-voice-dialog-backdrop"
-            dir="rtl"
-            onClick={(event) => {
-              if (event.target === event.currentTarget) {
-                setVoiceRequestOpen(false);
-              }
-            }}
-          >
-            <section
-              ref={voiceRequestDialog}
-              className="chat-voice-dialog"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="chat-voice-dialog-title"
-              aria-describedby="chat-voice-dialog-description"
-              tabIndex={-1}
-            >
-              <div className="chat-voice-dialog-heading">
-                <span className="chat-voice-dialog-icon" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" fill="none">
-                    <rect
-                      x="9"
-                      y="3"
-                      width="6"
-                      height="12"
-                      rx="3"
-                      stroke="currentColor"
-                      strokeWidth="1.7"
-                    />
-                    <path
-                      d="M5 11a7 7 0 0 0 14 0M12 18v3m-4 0h8"
-                      stroke="currentColor"
-                      strokeWidth="1.7"
-                      strokeLinecap="round"
-                    />
-                  </svg>
-                </span>
-                <div className="chat-voice-dialog-copy">
-                  <h2 id="chat-voice-dialog-title">تفعيل الرسائل الصوتية؟</h2>
-                  <p id="chat-voice-dialog-description">
-                    أرسل طلبًا للطرف الآخر. يبدأ التسجيل فقط بعد موافقتكما.
-                  </p>
-                </div>
-              </div>
-              <div className="chat-voice-dialog-actions">
-                <button
-                  type="button"
-                  className="chat-control-primary"
-                  onClick={() => {
-                    requestVoice();
-                    setVoiceRequestOpen(false);
-                  }}
-                >
-                  أرسل الطلب
-                </button>
-                <button
-                  type="button"
-                  className="chat-control-secondary"
-                  onClick={() => setVoiceRequestOpen(false)}
-                >
-                  ليس الآن
-                </button>
-              </div>
-            </section>
-          </div>,
-          document.body,
-        )}
     </main>
   );
 }

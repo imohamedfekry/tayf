@@ -21,6 +21,8 @@ export interface ClientToServerEvents {
   ping: () => void;
   find_partner: () => void;
   leave: () => void;
+  typing: (p: { roomId: string; isTyping: boolean }) => void;
+  voice_recording: (p: { roomId: string; recording: boolean }) => void;
   key_exchange: (p: { pub: Bytes }) => void;
   message: (p: { iv: Bytes; ct: Bytes; n: number }) => void;
   voice_request: () => void;
@@ -38,6 +40,8 @@ export interface ClientToServerEvents {
 export interface ServerToClientEvents {
   pong: (payload: { message: string }) => void;
   waiting: () => void;
+  typing: (p: { fromSocketId: string; isTyping: boolean }) => void;
+  voice_recording: (p: { fromSocketId: string; recording: boolean }) => void;
   partner_found: (p: {
     roomId: string;
     side: 0 | 1;
