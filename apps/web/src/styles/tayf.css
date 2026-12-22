@@ -1,0 +1,899 @@
+/* Tayf additions on top of BoardUI.
+ * 1. Freebuff-style theme: leaf-green accent ramp and near-black dark surfaces.
+ * 2. Arabic-aware font stack (Inter for Latin, Noto Sans Arabic for Arabic).
+ * 3. Aliases so the chat-only widgets (voice pill, voice player, activity
+ *    bubbles) read BoardUI semantic tokens and follow light/dark automatically.
+ */
+
+:root {
+  /* Dark ink that sits on the green accent fill (buttons, own bubbles). */
+  --tayf-on-accent: #10140c;
+  /* Bottom edge of the keycap Kbd badge. */
+  --tayf-kbd-edge: #a3a3a3;
+  /* Brand accent: leaf green (replaces BoardUI's default blue ramp). */
+  --color-accent-50: #f2f8ee;
+  --color-accent-100: #e1f0d8;
+  --color-accent-200: #c5e1b2;
+  --color-accent-300: #a5cf8c;
+  --color-accent-400: #8bbf6a;
+  --color-accent-500: #6fa84d;
+  --color-accent-600: #57873a;
+  --color-accent-700: #446b2e;
+  --color-accent-800: #365425;
+  --color-accent-900: #2c441f;
+  --color-accent-950: #15250d;
+}
+
+/* Near-black surfaces with a green-tinted hover, like the reference app. */
+.dark {
+  --color-background-full: #131313;
+  --color-background-primary-default: #1a1a1a;
+  --color-background-primary-hover: #222222;
+  --color-background-primary-active: #262626;
+  --color-background-primary-disabled: #1c1c1c;
+  --color-background-inner-default: #1a1a1a;
+  --color-background-secondary-default: #202020;
+  --color-background-secondary-hover: #272a25;
+  --color-background-tertiary-default: #262626;
+  --color-background-tertiary-hover: #2e2e2e;
+  --color-separator-border: #262626;
+  --color-border-button-default: #2c2c2c;
+  --color-border-button-hover: #3a3a3a;
+  --color-border-button-active: #4a4a4a;
+  --color-text-primary: #ededed;
+  --color-text-secondary: #a3a3a3;
+  --color-text-tertiary: #7a7a7a;
+  --color-text-placeholder: #6f6f6f;
+  --color-foreground-icon-primary: #e5e5e5;
+  --color-foreground-icon-secondary: #9a9a9a;
+  --color-foreground-icon-tertiary: #747474;
+  --color-kbd-background: #2a2a2a;
+  --color-kbd-foreground: #d4d4d4;
+  --tayf-kbd-edge: #151515;
+  --color-dropdown-item-hover-background: #272a25;
+  --color-avatar-neutral-background: #262626;
+  --color-input-disabled-background: #1c1c1c;
+}
+
+/* Primary actions carry dark ink on the green gradient, as in the reference. */
+.bg-button-primary:not(:disabled):not([aria-disabled='true']) {
+  color: var(--tayf-on-accent);
+}
+
+:root {
+  --font-sans:
+    var(--font-inter), var(--font-arabic), ui-sans-serif, system-ui, sans-serif,
+    "Apple Color Emoji", "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+
+  --w-text-xs: 0.75rem;
+  --w-text-sm: 0.875rem;
+
+  --color-paper: var(--color-background-full);
+  --color-paper-2: var(--color-background-primary-default);
+  --color-paper-3: var(--color-background-secondary-default);
+  --color-ink: var(--color-text-primary);
+  --color-ink-2: var(--color-text-secondary);
+  --color-muted: var(--color-text-tertiary);
+  --color-rule: var(--color-border-button-default);
+  --color-accent: var(--color-accent-500);
+  --color-accent-hi: var(--color-accent-400);
+  --color-accent-2: var(--color-accent-600);
+  --color-accent-ink: var(--tayf-on-accent);
+  --color-error: var(--color-text-error-primary);
+  --color-focus: var(--color-border-focus-ring);
+  --color-shade: #000;
+
+  --space-2xs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 40px;
+
+  --radius-card: 16px;
+  --radius-inner: 8px;
+  --radius-pill: 999px;
+
+  --dur-micro: 120ms;
+  --dur-short: 220ms;
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+.dark {
+  --color-accent-hi: var(--color-accent-300);
+  --color-accent-2: var(--color-accent-300);
+}
+
+/* Arabic script must not get Latin letter tracking: it breaks letter joining. */
+:lang(ar) {
+  letter-spacing: 0 !important;
+}
+
+/* The chat composer is the size container the voice pill expands inside.
+   Same pill outline as the skip button beside it. */
+.chat-input-bar {
+  container-type: inline-size;
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-pill);
+  background: var(--color-paper-2);
+  /* 3px + 40px button + 3px + 2px border = 48px, the skip button height. */
+  padding: 3px 4px;
+}
+
+.chat-input-bar.is-recording {
+  border-color: var(--color-error);
+}
+
+/* RTL bar order: message field at the right, mic next to it, send at the
+   left (the mic stays first in the DOM so React keeps its instance). */
+.chat-input-bar .chat-input-field {
+  order: 0;
+}
+
+.chat-input-bar .chat-mic {
+  order: 1;
+}
+
+.chat-input-bar .chat-send-button,
+.chat-input-bar .chat-recording-cancel {
+  order: 2;
+}
+
+/* One line is 40px tall: with the bar's 4px padding the bar is 48px, the
+   same height as the round buttons inside it. */
+.chat-input {
+  padding-block: 10px;
+  padding-inline: 8px;
+}
+
+/* The idle voice pill is the mic button: 40px circle inside the pill bar. */
+.chat-input-bar:not(.is-recording) .voice-pill {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+}
+
+.chat-input-bar:not(.is-recording) .voice-pill-center {
+  width: 40px;
+  height: 40px;
+}
+
+.voice-player {
+  position: relative;
+  display: grid;
+  width: 100%;
+  min-width: 0;
+  grid-template-columns: 40px minmax(16px, 1fr) 34px 40px;
+  align-items: center;
+  gap: var(--space-2xs);
+  color: inherit;
+}
+
+.voice-player.is-draft {
+  grid-template-columns: 36px minmax(16px, 1fr) 34px 38px;
+}
+
+.voice-player-play,
+.voice-player-speed {
+  display: inline-grid;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-pill);
+  background: var(--color-paper-3);
+  color: var(--color-accent-2);
+  cursor: pointer;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out),
+    opacity var(--dur-micro) var(--ease-out);
+}
+
+.voice-player-play svg {
+  width: 20px;
+  height: 20px;
+}
+
+.voice-player-speed {
+  width: 40px;
+  color: var(--color-ink-2);
+  font-size: var(--w-text-xs);
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+
+.voice-player.is-draft .voice-player-play {
+  width: 36px;
+  height: 36px;
+}
+
+.voice-player.is-draft .voice-player-speed {
+  width: 38px;
+}
+
+.voice-player-wave {
+  display: flex;
+  min-width: 0;
+  height: 28px;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  overflow: hidden;
+  color: var(--color-muted);
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.voice-player-wave span {
+  width: 2px;
+  min-width: 1px;
+  flex: 1 1 0;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+}
+
+.voice-player-wave span:nth-child(5n + 1) {
+  height: 9px;
+}
+
+.voice-player-wave span:nth-child(5n + 2) {
+  height: 17px;
+}
+
+.voice-player-wave span:nth-child(5n + 3) {
+  height: 24px;
+}
+
+.voice-player-wave span:nth-child(5n + 4) {
+  height: 13px;
+}
+
+.voice-player-wave span:nth-child(5n) {
+  height: 20px;
+}
+
+.voice-player-wave span[data-played] {
+  color: var(--color-accent-hi);
+}
+
+.voice-player-time {
+  color: var(--color-ink-2);
+  font-size: var(--w-text-xs);
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.voice-player-audio {
+  display: none;
+}
+
+.voice-player-error {
+  grid-column: 1 / -1;
+  color: var(--color-error);
+  font-size: var(--w-text-xs);
+}
+
+.voice-player-play:focus-visible,
+.voice-player-speed:focus-visible,
+.voice-player-wave:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 3px;
+}
+
+.voice-player-play:disabled,
+.voice-player-speed:disabled {
+  border-color: var(--color-rule);
+  background: var(--color-paper-2);
+  color: var(--color-muted);
+  cursor: not-allowed;
+}
+
+.chat-message.is-mine .voice-player-wave {
+  color: color-mix(in oklab, var(--color-accent-ink) 45%, transparent);
+}
+
+.chat-message.is-mine .voice-player-wave span[data-played] {
+  color: var(--color-accent-ink);
+}
+
+.chat-message.is-mine .voice-player-time,
+.chat-message.is-mine .voice-player-speed {
+  color: var(--color-accent-ink);
+}
+
+.chat-message.is-voice {
+  width: min(18rem, 76vw);
+  padding: var(--space-sm);
+}
+
+.chat-voice-message {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.chat-voice-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  color: currentColor;
+  font-size: var(--w-text-sm);
+}
+
+.chat-voice-label svg {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  color: currentColor;
+}
+/* ---- Typing / voice-recording bubbles (pinned above the composer, always visible) ---- */
+.chat-activity {
+  position: absolute;
+  right: max(var(--space-md), env(safe-area-inset-right));
+  bottom: 0;
+  left: max(var(--space-md), env(safe-area-inset-left));
+  z-index: 1;
+  display: flex;
+  width: auto;
+  max-width: 860px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-xs);
+  margin-inline: auto;
+  padding-block: var(--space-xl) var(--space-sm);
+  background: linear-gradient(to top, var(--color-paper) 60%, transparent);
+  pointer-events: none;
+  direction: ltr;
+}
+
+.chat-activity .chat-typing-bubble,
+.chat-activity .chat-voice-rec-bubble {
+  align-self: flex-start;
+  box-shadow: 0 6px 18px color-mix(in oklab, var(--color-shade) 35%, transparent);
+}
+
+.chat-typing-bubble,
+.chat-voice-rec-bubble {
+  display: inline-flex;
+  width: fit-content;
+  max-width: min(80%, 620px);
+  align-items: center;
+  gap: var(--space-sm);
+  /* feed is RTL: cross-end = physical left = peer's side (same as incoming messages) */
+  align-self: flex-start;
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-card);
+  border-end-start-radius: var(--radius-inner);
+  background: var(--color-paper-2);
+  color: var(--color-ink-2);
+}
+
+.chat-typing-bubble {
+  gap: 6px;
+  padding: var(--space-sm) var(--space-md);
+}
+
+.chat-typing-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0.55;
+  animation: chat-typing-bounce 1.2s ease-in-out infinite;
+}
+
+.chat-typing-dot:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.chat-typing-dot:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+@keyframes chat-typing-bounce {
+  0%,
+  60%,
+  100% {
+    transform: translateY(0);
+    opacity: 0.4;
+  }
+  30% {
+    transform: translateY(-5px);
+    opacity: 1;
+  }
+}
+
+.chat-voice-rec-icon {
+  position: relative;
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--color-error) 18%, transparent);
+  color: var(--color-error);
+}
+
+.chat-voice-rec-icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.chat-voice-rec-live {
+  position: absolute;
+  inset-block-start: -2px;
+  inset-inline-end: -2px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--color-error);
+  animation: chat-rec-pulse 1.1s ease-in-out infinite;
+}
+
+@keyframes chat-rec-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+  50% {
+    transform: scale(1.5);
+    opacity: 0.45;
+  }
+}
+
+.chat-voice-rec-bars {
+  display: inline-flex;
+  height: 20px;
+  align-items: center;
+  gap: 3px;
+}
+
+.chat-voice-rec-bars i {
+  width: 3px;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: currentColor;
+  opacity: 0.7;
+  transform-origin: center;
+  animation: chat-rec-bar 0.9s ease-in-out infinite;
+}
+
+.chat-voice-rec-bars i:nth-child(1) {
+  animation-delay: 0s;
+}
+.chat-voice-rec-bars i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.chat-voice-rec-bars i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.chat-voice-rec-bars i:nth-child(4) {
+  animation-delay: 0.45s;
+}
+.chat-voice-rec-bars i:nth-child(5) {
+  animation-delay: 0.6s;
+}
+
+@keyframes chat-rec-bar {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.chat-voice-rec-label {
+  font-size: var(--w-text-sm);
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-typing-dot,
+  .chat-voice-rec-live,
+  .chat-voice-rec-bars i {
+    animation: none;
+  }
+}
+.voice-pill {
+  position: relative;
+  z-index: 1;
+  isolation: isolate;
+  display: inline-grid;
+  width: 48px;
+  height: 48px;
+  flex: 0 0 48px;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-pill);
+  background: var(--color-paper-3);
+  color: var(--color-ink-2);
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  transition:
+    color var(--dur-micro) var(--ease-out),
+    transform var(--dur-micro) var(--ease-out);
+}
+
+.voice-pill:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.voice-pill-surface {
+  position: absolute;
+  z-index: -1;
+  inset-block: 0;
+  right: 0;
+  width: 100cqi;
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-pill);
+  background: var(--color-paper-3);
+  transform: scaleX(0);
+  transform-origin: right center;
+  transition:
+    border-color var(--dur-short) var(--ease-out),
+    background-color var(--dur-short) var(--ease-out),
+    transform var(--dur-short) var(--ease-out);
+  pointer-events: none;
+}
+
+.voice-pill[data-state='listening'] {
+  color: var(--color-accent-2);
+  border-color: transparent;
+  background: transparent;
+}
+
+.voice-pill[data-state='listening'] .voice-pill-surface {
+  border-color: transparent;
+  background: transparent;
+  transform: scaleX(1);
+}
+
+@container (max-width: 245px) {
+  .voice-pill-wave {
+    display: none;
+  }
+
+  .voice-pill-cancel {
+    right: 100%;
+    width: min(91px, calc(100cqi - 48px));
+  }
+}
+
+/* While recording, the bar holds only the recorder: stop pill at the end,
+ * timer and waveform in the middle, cancel at the other end. The textarea
+ * (and its placeholder) is not rendered, so nothing shows under the wave. */
+.chat-input-bar.is-recording {
+  align-items: center;
+}
+
+.chat-input-bar.is-recording .voice-pill {
+  display: block;
+  flex: 1 1 auto;
+  width: auto;
+  height: 40px;
+  border-color: transparent;
+  background: transparent;
+}
+
+.chat-input-bar.is-recording .voice-pill-center {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+
+.chat-input-bar.is-recording .voice-pill-time {
+  right: 40px;
+  width: 44px;
+}
+
+.chat-input-bar.is-recording .voice-pill-wave {
+  top: 4px;
+  right: 86px;
+  left: auto;
+  width: calc(100% - 90px);
+}
+
+.chat-input-bar.is-recording .voice-pill-cancel {
+  display: none;
+}
+
+@container (max-width: 245px) {
+  .chat-input-bar.is-recording .voice-pill-wave {
+    display: none;
+  }
+}
+
+@container (max-width: 310px) {
+  .chat-recording-cancel {
+    width: 40px;
+    padding: 0;
+  }
+
+  .chat-recording-cancel span {
+    display: none;
+  }
+}
+
+.voice-pill[data-pressed] {
+  transform: scale(0.95);
+}
+
+.voice-pill-center {
+  position: relative;
+  display: grid;
+  width: 48px;
+  height: 48px;
+  place-items: center;
+}
+
+.voice-pill-mic {
+  width: 24px;
+  height: 24px;
+}
+
+.voice-pill-stop {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  background: currentColor;
+  box-shadow: 0 0 0 7px color-mix(in oklab, currentColor 12%, transparent);
+}
+
+.voice-pill-wave {
+  position: absolute;
+  top: 8px;
+  right: calc(100% + 46px);
+  width: max(91px, calc(100cqi - 190px));
+  height: 32px;
+  pointer-events: none;
+}
+
+.voice-pill-time {
+  position: absolute;
+  inset-block: 0;
+  right: 100%;
+  display: grid;
+  width: 46px;
+  place-items: center;
+  color: var(--color-accent-2);
+  font-size: var(--w-text-xs);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  line-height: 1;
+  pointer-events: none;
+}
+
+.voice-pill-cancel {
+  position: absolute;
+  inset-block: 0;
+  right: calc(100% + 46px);
+  display: inline-flex;
+  width: 91px;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2xs);
+  color: var(--color-error);
+  font-size: var(--w-text-xs);
+  font-weight: 600;
+  line-height: 1;
+  pointer-events: none;
+}
+
+/* Voice bubble on a "mine" message: controls sit on the accent fill. */
+.chat-message.is-mine .voice-player-play,
+.chat-message.is-mine .voice-player-speed {
+  border-color: transparent;
+  background: color-mix(in oklab, var(--tayf-on-accent) 16%, transparent);
+  color: var(--tayf-on-accent);
+}
+
+.chat-message.is-mine .voice-player-speed {
+  color: var(--tayf-on-accent);
+}
+
+/* ---- Skip button: first press arms it, a second press within 4s skips ---- */
+.chat-skip-button {
+  position: relative;
+  isolation: isolate;
+  width: 162px;
+  min-width: 162px;
+  flex: 0 0 162px;
+  overflow: clip;
+  padding: var(--space-sm);
+  border: 1px solid var(--color-rule);
+  border-radius: var(--radius-pill);
+  background: var(--color-paper-2);
+  color: var(--color-ink-2);
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  cursor: pointer;
+  direction: ltr;
+  transition:
+    background-color var(--dur-micro) var(--ease-out),
+    border-color var(--dur-micro) var(--ease-out),
+    color var(--dur-micro) var(--ease-out);
+}
+
+.chat-skip-button kbd {
+  position: relative;
+  z-index: 1;
+}
+
+/* The label wrapper is a flex item, so z-index works without positioning.
+   Keeping it static lets the countdown fill size itself to the button. */
+.chat-skip-button > span:not(.chat-skip-progress) {
+  z-index: 1;
+  gap: 8px;
+}
+
+.chat-skip-button.is-confirming {
+  border-color: transparent;
+  background-image: var(--gradient-button-danger-default);
+  color: #fff;
+}
+
+.chat-skip-button.is-confirming kbd {
+  border-bottom-color: color-mix(in oklab, #000 30%, transparent);
+  background: color-mix(in oklab, #fff 22%, transparent);
+  color: #fff;
+}
+
+.chat-skip-progress {
+  position: absolute;
+  z-index: 0;
+  inset: 0;
+  background: color-mix(in oklab, #000 20%, transparent);
+  transform: scaleX(0);
+  transform-origin: left center;
+  pointer-events: none;
+}
+
+.chat-skip-button.is-confirming .chat-skip-progress {
+  animation: chat-skip-countdown 4s linear forwards;
+}
+
+@keyframes chat-skip-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* Phones: no keyboard hint (there is no Esc key) and a compact skip button,
+   so the message input keeps almost the whole width. */
+@media (max-width: 639px) {
+  .chat-skip-button kbd {
+    display: none;
+  }
+
+  .chat-skip-button {
+    width: auto;
+    min-width: 0;
+    flex: 0 0 auto;
+    padding-inline: 14px;
+  }
+}
+
+@media (hover: hover) {
+  .chat-skip-button:hover:not(:disabled):not(.is-confirming) {
+    border-color: var(--color-accent);
+    background: var(--color-paper-3);
+    color: var(--color-ink);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chat-skip-button.is-confirming .chat-skip-progress {
+    animation: none;
+    transform: scaleX(1);
+  }
+}
+
+/* ---- Peer country inside the intro headline: flag + Arabic name ---- */
+.chat-country {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+.chat-country-flag {
+  width: 24px;
+  height: 17px;
+  border-radius: 3px;
+  object-fit: cover;
+  box-shadow: 0 0 0 1px color-mix(in oklab, var(--color-ink) 22%, transparent);
+}
+
+/* ---- Keep-in-touch bar: one rounded bar, close on the left ---- */
+.chat-keep-panel {
+  display: flex;
+  width: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-rule);
+  border-radius: 28px;
+  background: var(--color-paper-2);
+  color: var(--color-ink);
+  text-align: start;
+  direction: rtl;
+}
+
+.chat-keep-panel.is-available {
+  border-color: color-mix(in oklab, var(--color-accent-500) 45%, var(--color-rule));
+  background: color-mix(in oklab, var(--color-accent-500) 15%, var(--color-paper-2));
+}
+
+.chat-keep-copy {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.chat-keep-title {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+.chat-keep-sub {
+  margin: 0;
+  color: var(--color-ink-2);
+  font-size: 0.875rem;
+  line-height: 1.5;
+}
+
+.chat-keep-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+}
+
+.chat-keep-icon {
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  color: var(--color-accent-hi);
+}
+
+.chat-keep-panel .chat-keep-pill {
+  height: 40px;
+  flex: 0 0 auto;
+  padding-inline: 16px;
+}
+
+.chat-keep-panel .chat-keep-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.chat-keep-panel > button {
+  flex: 0 0 auto;
+}

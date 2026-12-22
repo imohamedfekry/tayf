@@ -1,15 +1,12 @@
 'use client';
 
+import { Button } from '@/components/base/buttons/button';
 import { pingServer } from '@/lib/socket-client';
 
 export function PingButton() {
   return (
-    <button
-      className="rounded border px-4 py-2"
-      onClick={pingServer}
-      type="button"
-    >
+    <Button variant="secondary" size="medium" onClick={pingServer}>
       Check server connection
-    </button>
+    </Button>
   );
 }

@@ -22,6 +22,7 @@ import {
   ContactPresenceManager,
   type PresenceSocket,
 } from '../contacts/presence';
+import { normalizeCountryCode, resolveCountry } from '../geo/country';
 import {
   reduceKeepState,
   type KeepState,
@@ -35,6 +36,9 @@ import {
 } from './match-sound';
 
 type AppSocket = Socket<ServerToClientEvents, ClientToServerEvents>;
+
+/* How long a new search may wait for the country lookup before pairing. */
+const PAIR_COUNTRY_WAIT_MS = 1500;
 
 export type Status =
   | 'idle'
@@ -74,6 +78,7 @@ type PairPayload = {
   ticket: string;
   via?: 'contact';
   contactId?: string;
+  peerCountry?: string | null;
 };
 type KeepOffer = { roomId: string; deadlineAt: number };
 type PendingContactInvite = {
@@ -134,6 +139,7 @@ function recorderErrorText(error: unknown): string {
 type ChatState = {
   status: Status;
   fingerprint: string | null;
+  peerCountry: string | null;
   messages: ChatMessage[];
   voiceState: VoiceState;
   recording: boolean;
@@ -523,6 +529,9 @@ export const useChat = create<ChatState>()((set, get) => {
 
     current.on('connect', () => {
       void startContactPresence(current);
+      void resolveCountry().then((country) => {
+        if (country && current.connected) current.emit('geo_set', { country });
+      });
       if (get().status === 'reconnecting') {
         const pair = session && !session.closed
           ? {
@@ -538,14 +547,20 @@ export const useChat = create<ChatState>()((set, get) => {
       }
     });
 
-    current.on('pair_attached', ({ roomId }) => {
+    current.on('pair_attached', ({ roomId, peerCountry }) => {
       const pair = pendingPair;
       if (!pair || pair.roomId !== roomId) return;
       pendingPair = null;
+      const country =
+        normalizeCountryCode(peerCountry) ??
+        normalizeCountryCode(pair.peerCountry);
       if (session?.roomId === roomId && !session.closed) {
         const active = session;
         if (active.established) {
-          set({ status: 'chatting' });
+          set({
+            status: 'chatting',
+            ...(country ? { peerCountry: country } : {}),
+          });
           return;
         }
         active.cryptoP
@@ -553,12 +568,19 @@ export const useChat = create<ChatState>()((set, get) => {
             if (!active.closed) current.emit('key_exchange', { pub: crypto.publicKey });
           })
           .catch(() => failSession(active, 'تعذر استعادة التشفير'));
-        set({ status: 'handshaking' });
+        set({
+          status: 'handshaking',
+          ...(country ? { peerCountry: country } : {}),
+        });
         return;
       }
       const next = startSession(pair);
       session = next;
-      set({ status: 'handshaking', fingerprint: null });
+      set({
+        status: 'handshaking',
+        fingerprint: null,
+        ...(country ? { peerCountry: country } : {}),
+      });
       next.cryptoP
         .then((crypto) => {
           if (!next.closed) current.emit('key_exchange', { pub: crypto.publicKey });
@@ -580,6 +602,7 @@ export const useChat = create<ChatState>()((set, get) => {
       set({
         status: 'handshaking',
         fingerprint: null,
+        peerCountry: normalizeCountryCode(pair.peerCountry),
         // إخفاء تأكيد حفظ جهة الاتصال من محادثة سابقة عند بدء محادثة جديدة
         ...(get().keepOffer === null && get().keepState.kind === 'confirmed'
           ? { keepState: { kind: 'hidden' as const } }
@@ -920,6 +943,7 @@ export const useChat = create<ChatState>()((set, get) => {
   return {
     status: 'idle',
     fingerprint: null,
+    peerCountry: null,
     messages: [],
     voiceState: 'locked',
     recording: false,
@@ -954,18 +978,32 @@ export const useChat = create<ChatState>()((set, get) => {
       set({
         status: 'searching',
         fingerprint: null,
+        peerCountry: null,
         messages: [],
         // لا توريث حالة "بقاء" من محادثة انتهت إلى محادثة جديدة
         ...(activeOffer || keepInProgress
           ? {}
           : { keepState: { kind: 'hidden' as const } }),
       });
-      if (current.connected) {
-        current.emit('find_partner');
-      } else {
-        current.once('connect', () => current.emit('find_partner'));
-        current.connect();
-      }
+      // Announce the country before asking for a partner, so the peer
+      // receives it with partner_found.
+      const waitCountry = new Promise<null>((resolve) => {
+        setTimeout(() => resolve(null), PAIR_COUNTRY_WAIT_MS);
+      });
+      void Promise.race([resolveCountry(), waitCountry]).then((country) => {
+        if (country) {
+          if (current.connected) current.emit('geo_set', { country });
+          else {
+            current.once('connect', () => current.emit('geo_set', { country }));
+          }
+        }
+        if (current.connected) {
+          current.emit('find_partner');
+        } else {
+          current.once('connect', () => current.emit('find_partner'));
+          current.connect();
+        }
+      });
     },
 
     send: async (text) => {

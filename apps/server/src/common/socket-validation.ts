@@ -4,6 +4,7 @@ const GCM_TAG_BYTES = 16;
 const ROOM_ID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const TAG_PATTERN = new RegExp(`^[0-9a-f]{${TAG_HEX_LEN}}$`);
+const COUNTRY_CODE_PATTERN = /^[A-Z]{2}$/;
 
 export type SocketCipherMessage = {
   iv: Buffer;
@@ -45,6 +46,12 @@ export function parseRoomId(value: unknown): string | null {
 
 export function parsePairSide(value: unknown): 0 | 1 | null {
   return value === 0 || value === 1 ? value : null;
+}
+
+export function parseCountryCode(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const code = value.trim().toUpperCase();
+  return COUNTRY_CODE_PATTERN.test(code) ? code : null;
 }
 
 export function parseTag(value: unknown): string | null {

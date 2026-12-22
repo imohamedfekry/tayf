@@ -19,6 +19,7 @@ import { randomUUID } from 'node:crypto';
 import type { Server, Socket } from 'socket.io';
 import {
   isBoolean,
+  parseCountryCode,
   parsePairSide,
   parsePresenceWatchTags,
   parseRoomId,
@@ -54,7 +55,13 @@ type KeepWindow = {
   side1SocketId: string;
   deadlineAt: number;
 };
-type PairRegistry = { side0SocketId: string; side1SocketId: string };
+type PairRegistry = {
+  side0SocketId: string;
+  side1SocketId: string;
+  side0Country?: string | null;
+  side1Country?: string | null;
+};
+type PairSocket = { id: string; data?: { country?: unknown } };
 const KEEP_ROOM = 'k:';
 
 @WebSocketGateway({ cors: { origin: process.env.WEB_ORIGIN } })
@@ -117,6 +124,19 @@ export class MatchingGateway
   @SubscribeMessage('leave')
   async leave(@ConnectedSocket() client: Socket): Promise<void> {
     await this.endChat(client);
+  }
+
+  @SubscribeMessage('geo_set')
+  setCountry(
+    @ConnectedSocket() client: Socket,
+    @MessageBody() body: unknown,
+  ): void {
+    const country = parseCountryCode(
+      body && typeof body === 'object'
+        ? (body as { country?: unknown }).country
+        : null,
+    );
+    if (country) client.data.country = country;
   }
 
   @SubscribeMessage('pair_attach')
@@ -205,7 +225,9 @@ export class MatchingGateway
       (await this.redis.client.exists(storageKeys.keyExchanged(roomId, side)))
         ? room
         : undefined;
-    client.emit('pair_attached', { roomId });
+    const peerCountry =
+      side === 0 ? registry.side1Country ?? null : registry.side0Country ?? null;
+    client.emit('pair_attached', { roomId, peerCountry });
     if (disconnectState === 2) {
       client.to(room).emit('partner_reconnected', { roomId });
     }
@@ -438,14 +460,18 @@ export class MatchingGateway
   }
 
   private async createPair(
-    sideZero: Pick<Socket, 'id'>,
-    sideOne: Pick<Socket, 'id'>,
+    sideZero: PairSocket,
+    sideOne: PairSocket,
     via?: 'contact',
   ): Promise<void> {
     const roomId = randomUUID();
+    const side0Country = this.countryOf(sideZero);
+    const side1Country = this.countryOf(sideOne);
     const registry: PairRegistry = {
       side0SocketId: sideZero.id,
       side1SocketId: sideOne.id,
+      side0Country,
+      side1Country,
     };
     await Promise.all([
       this.redis.client.set(
@@ -477,19 +503,21 @@ export class MatchingGateway
       roomId,
       side: 0,
       ticket: this.tickets.create(roomId, 0),
+      peerCountry: side1Country,
       ...(via ? { via } : {}),
     });
     this.server.to(sideOne.id).emit('partner_found', {
       roomId,
       side: 1,
       ticket: this.tickets.create(roomId, 1),
+      peerCountry: side0Country,
       ...(via ? { via } : {}),
     });
   }
 
   private async createContactPair(
-    requester: Pick<Socket, 'id'>,
-    recipient: Pick<Socket, 'id'>,
+    requester: PairSocket,
+    recipient: PairSocket,
   ): Promise<void> {
     await this.createPair(requester, recipient, 'contact');
   }
@@ -886,7 +914,12 @@ export class MatchingGateway
       ) {
         return null;
       }
-      return registry;
+      return {
+        side0SocketId: registry.side0SocketId,
+        side1SocketId: registry.side1SocketId,
+        side0Country: parseCountryCode(registry.side0Country),
+        side1Country: parseCountryCode(registry.side1Country),
+      };
     } catch (error) {
       this.logger.warn(`Discarded malformed pair registry: ${String(error)}`);
       return null;
@@ -895,6 +928,10 @@ export class MatchingGateway
 
   private roomOf(client: Socket): string | undefined {
     return [...client.rooms].find((room) => room.startsWith(ROOM));
+  }
+
+  private countryOf(socket: PairSocket): string | null {
+    return parseCountryCode(socket.data?.country);
   }
 
   private stringArray(value: unknown): string[] {

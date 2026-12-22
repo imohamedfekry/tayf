@@ -11,10 +11,14 @@ export function proxy(request: NextRequest) {
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${isDevelopment ? " 'unsafe-eval'" : ''}`,
     `style-src 'self' 'nonce-${nonce}'`,
-    "img-src 'self' blob: data:",
+    // BoardUI components set CSS custom properties inline (spinner arcs,
+    // textarea auto-grow); allow style attributes without allowing new
+    // inline <style> elements, which still need the nonce.
+    "style-src-attr 'unsafe-inline'",
+    "img-src 'self' blob: data: https://flagcdn.com",
     "media-src 'self' blob:",
     "font-src 'self' data:",
-    `connect-src 'self' ${serverOrigin} ${socketOrigin}`,
+    `connect-src 'self' ${serverOrigin} ${socketOrigin} https://api.country.is https://ipwho.is`,
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",

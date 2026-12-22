@@ -19,6 +19,7 @@ export type ContactTag = string;
 
 export interface ClientToServerEvents {
   ping: () => void;
+  geo_set: (p: { country: string }) => void;
   find_partner: () => void;
   leave: () => void;
   typing: (p: { roomId: string; isTyping: boolean }) => void;
@@ -47,8 +48,9 @@ export interface ServerToClientEvents {
     side: 0 | 1;
     ticket: string;
     via?: 'contact';
+    peerCountry?: string | null;
   }) => void;
-  pair_attached: (p: { roomId: string }) => void;
+  pair_attached: (p: { roomId: string; peerCountry?: string | null }) => void;
   pair_invalid: (p: { roomId: string }) => void;
   keep_available: (p: { roomId: string; deadlineAt: number }) => void;
   partner_left: (p?: { reason?: 'disconnect-timeout' }) => void;
